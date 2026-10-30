@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, cast
+from typing import Any, Protocol, TypedDict, cast
 
 import numpy as np
 import pytest
@@ -121,6 +121,91 @@ def test_a_build_time_parameter_holds_its_declared_type() -> None:
         "False, not 'no' (str)"
     )
     assert trace(Defaulted, {"has_loading": True}).statics == {"has_loading": True}
+
+
+class Loadings(TypedDict):
+    """A TypedDict, which isinstance refuses."""
+
+    premium: float
+
+
+class Rated(Protocol):
+    """A protocol that is not @runtime_checkable, which isinstance refuses."""
+
+    rate: float
+
+
+class RefusesChecks(type):
+    """A metaclass that refuses every isinstance check against its classes."""
+
+    def __instancecheck__(cls, instance: object) -> bool:
+        raise TypeError(f"{cls.__name__} does not support isinstance()")
+
+
+class Opaque(metaclass=RefusesChecks):
+    """A class isinstance cannot check."""
+
+
+class Plain:
+    """A class isinstance checks."""
+
+
+def test_a_build_time_parameter_isinstance_cannot_check_is_not_checked() -> None:
+    """``Static[T]`` for a class ``T`` that isinstance raises for (``Any``, a TypedDict, a
+    Protocol that is not @runtime_checkable, a class whose metaclass refuses) is not checked, as
+    a ``T`` that is not a class is not, and ``Static[object]`` takes a bool too: such a parameter
+    builds, as its default and as given to build(). A class isinstance can check still is."""
+
+    class Configured(Product):
+        model_point = SIMPLE_SCHEMA
+        anything: Static[Any] = 1
+        something: Static[object] = True
+        loadings: Static[Loadings] = Loadings(premium=1.1)
+        rated: Static[Rated] = cast(Any, None)
+        opaque: Static[Opaque] = cast(Any, "opaque")
+
+        @var
+        def premium(self, t: Int) -> Money:
+            return self.mp.pols_if_init * self.mp.premium * self.loadings["premium"]
+
+    assert trace(Configured).statics == {
+        "anything": 1,
+        "something": True,
+        "loadings": {"premium": 1.1},
+        "rated": None,
+        "opaque": "opaque",
+    }
+    given: dict[str, Any] = {  # Any: build() also takes backend
+        "anything": "text",
+        "something": None,
+        "loadings": {"premium": 1.2},
+        "rated": 0.05,
+        "opaque": 3,
+    }
+    compiled = build(Configured, **given)
+    assert compiled.graph.statics == given
+    assert render(compiled.graph.variables["premium"].expr) == (
+        "((mp.pols_if_init * mp.premium) * 1.2)"
+    )
+
+    class Kept(Product):
+        model_point = SIMPLE_SCHEMA
+        plain: Static[Plain] = Plain()
+
+        @var
+        def premium(self, t: Int) -> Money:
+            return self.mp.pols_if_init * self.mp.premium
+
+    assert isinstance(trace(Kept).statics["plain"], Plain)
+    with pytest.raises(BuildError) as info:
+        build(Kept, plain="plain")
+    assert info.value.message == (
+        f"build({Kept.__qualname__}, plain=...): plain is a build-time parameter declared "
+        "Static[Plain], so its value is a Plain, not 'plain' (str)"
+    )
+    assert info.value.loc is not None
+    assert info.value.loc.function == Kept.__qualname__
+    assert info.value.loc.file.endswith("test_tracing.py")
 
 
 def test_python_if_on_symbolic_value_names_where() -> None:
