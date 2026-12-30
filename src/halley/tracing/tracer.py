@@ -192,8 +192,10 @@ def _check_static(
     would build the other branch), ``Static[int]`` an integer that is not a bool,
     ``Static[float]`` a number that is not a bool, each a Python number, as a formula takes it (a
     NumPy scalar is not a constant of the graph). A ``T`` that is not a class (a union, a
-    ``Literal``) is not checked. A BuildError at the class otherwise."""
-    if not isinstance(kind, type):
+    ``Literal``) is not checked, nor is a class that ``isinstance`` refuses (a ``TypedDict``, a
+    ``Protocol`` that is not ``@runtime_checkable``), and ``Static[Any]`` and ``Static[object]``
+    take anything, a bool included. A BuildError at the class otherwise."""
+    if not isinstance(kind, type) or kind is Any or kind is object:
         return
     if kind is bool:
         ok, wanted = value is True or value is False, "True or False"
@@ -202,7 +204,10 @@ def _check_static(
     elif kind is float:
         ok, wanted = isinstance(value, (int, float)), "a number"
     else:
-        ok, wanted = isinstance(value, kind), f"a {kind.__name__}"
+        try:
+            ok, wanted = isinstance(value, kind), f"a {kind.__name__}"
+        except Exception:  # its metaclass refuses the check, as a TypedDict's does
+            return
     if isinstance(value, bool) and kind is not bool:
         ok = False  # True is an int to Python, never a month count or a rate
     if ok:
