@@ -4,7 +4,7 @@ Changes that a user of Halley's runs, run directories or authoring API can see. 
 decisions and their reasons live in the design documents; this file records what changed and
 when.
 
-## 0.2.1 (unreleased)
+## 0.2.1 (2026-12-31)
 
 Halley 0.2.0 ran six kinds of formula without an error or a warning and gave a wrong number, on
 both backends. So did 0.1.0, which has the NumPy backend only. Each now gives the right number or
