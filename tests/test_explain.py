@@ -38,12 +38,16 @@ from halley.authoring import int_field
 from halley.products.term_assurance import VALUATION_DATE
 from halley.runtime import recompute, within
 from models import (
+    KEYED_BY_K,
     SIMPLE_SCHEMA,
     VAL,
     Expensed,
     Indexed,
+    KeyedByK,
     Margin,
+    k_points,
     margin_table,
+    rate_table,
     scenario_file,
     simple_model_points,
 )
@@ -105,6 +109,51 @@ def test_recompute_matches_the_generated_code_for_every_helper(tmp_path: Path) -
         "exp_out(t+1)",
         "claims(t+1)",
     }
+
+
+@pytest.mark.parametrize("backend", ["numpy", "numba"])
+def test_recompute_reads_a_table_where_a_discarded_key_divides_by_zero(
+    backend: str, tmp_path: Path
+) -> None:
+    """The run reads the table, or the month of an ``at()``, at 0 and ``where()`` discards it;
+    the interpreter turned the key into a NaN and stopped with a bare ValueError."""
+    if backend == "numba":
+        pytest.importorskip("numba", reason="the Numba backend needs numba")
+    res = run(
+        build(KeyedByK, backend=backend),
+        model_points=k_points(0, 2, 3),
+        tables={"rate": rate_table()},
+        settings=RunSettings(valuation_date=VAL),
+        run_dir=tmp_path / "keyed",
+    )
+    for name, lanes in KEYED_BY_K.items():
+        for pid, lane in zip(res.ids, lanes, strict=True):
+            assert res.lane(name, pid).tolist() == lane, (name, pid)
+            assert [recompute(res, pid, name, t) for t in range(7)] == lane, (name, pid)
+    e = explain(res, "S00", "whole", 1)
+    assert e.value == 0.5
+    assert dict(e.inputs) == {"mp.k": 0, "tables.rate.v[(12 // mp.k)]": 0.0}
+
+
+def test_recompute_raises_a_whole_number_as_the_run_does(tmp_path: Path) -> None:
+    """``where(k > 2, 2, 0.5)`` is an array of floats in the generated code; the interpreter
+    held the 2 as a Python int, which NumPy refuses to raise to a negative power."""
+
+    class Mixed(Product):
+        model_point = SIMPLE_SCHEMA
+
+        @var
+        def x(self, t: Int) -> Factor:
+            return where(self.mp.k > 2, 2, 0.5) ** -1  # type: ignore[return-value]
+
+    res = run(
+        build(Mixed),
+        model_points=k_points(3, 1),
+        settings=RunSettings(valuation_date=VAL),
+        run_dir=tmp_path / "mixed",
+    )
+    assert [recompute(res, pid, "x", 1) for pid in res.ids] == [0.5, 2.0]
+    assert [res.lane("x", pid)[1] for pid in res.ids] == [0.5, 2.0]
 
 
 def test_explain_a_member_without_a_terminal_at_the_horizon(tmp_path: Path) -> None:
@@ -383,7 +432,7 @@ def _pow_mismatch_month(den: int = 1000, horizon: int = 12) -> tuple[int, int]:
 
 def test_recompute_takes_libm_pow_inside_a_recursive_component(tmp_path: Path) -> None:
     """Inside a recursive component ``t`` is a Python int, so ``((t + k) / 1000) ** 0.5`` is a
-    Python float raised by libm's pow; outside one the same expression is the month column
+    plain number raised by libm's pow; outside one the same expression is the month column
     raised through the sqrt fast path. The interpreter is told the reader's direction and takes
     each path accordingly."""
     k, t_hit = _pow_mismatch_month()
@@ -406,7 +455,7 @@ def test_recompute_takes_libm_pow_inside_a_recursive_component(tmp_path: Path) -
             return ((t + k) / 1000) ** 0.5
 
     compiled = build(Stepped)
-    assert f"(((t + {k}) / 1000) ** 0.5)" in compiled.source
+    assert f"(np.float64(((t + {k}) / 1000)) ** 0.5)" in compiled.source
     assert f"(((_t[1:H+1] + {k}) / 1000) ** 0.5)" in compiled.source
     res = run(
         compiled,

@@ -22,10 +22,10 @@ before a table read it tests each key against its declared range, before an ``at
 statement that reads it, and on a failure it records the check in per-lane error arrays (its
 place in the order the NumPy backend evaluates checks, and the range of the values that failed
 there) and reads 0 instead. Before it stores a value it tests that the value does not come from
-a division by zero (``zero_division``). After the kernel the wrapper raises the NumPy backend's
-text for the first failing check in that order, naming the lanes the NumPy backend names
-(:func:`raise_first`), then runs the NumPy backend's own probability check on the component's
-outputs; the finiteness check runs at the end, as there.
+a division by zero or from a comparison with a NaN (``fault``). After the kernel the wrapper
+raises the NumPy backend's text for the first failing check in that order, naming the lanes the
+NumPy backend names (:func:`raise_first`), then runs the NumPy backend's own probability check on
+the component's outputs; the finiteness check runs at the end, as there.
 
 The module text is ``CompiledModel.source``. It is written to a real file, :func:`cache_dir`
 ``/ <ir_hash>-<sha256 of the text, 16 digits>.py`` (:func:`module_stem`), and imported from
@@ -61,11 +61,12 @@ from halley.codegen.numpy_backend import (
     ARRAY,
     BatchFn,
     LaneError,
-    division_text,
+    fault,
+    fault_text,
     negative_literal,
+    raises_infinity,
     run_batch,
     value_kind,
-    zero_division,
 )
 from halley.errors import BuildError, Loc
 from halley.ir import units
@@ -181,8 +182,8 @@ def raise_first(
             if scalar
             else f"scen.{name}.at(...) reads a month outside the scenario file"
         )
-    elif kind == "zero":
-        message = f"{variable} divides by zero in {params[0]}"
+    elif kind == "fault":
+        message = f"{variable} {params[0]}"
     else:  # series_at
         name, start = params
         last = lasts[name]
@@ -229,6 +230,14 @@ def _where(c, a, b):
 
 
 @numba.njit({_OPTIONS})
+def _power(a, b):
+    """The NumPy backend's _power for one lane."""
+    if a == -np.inf and b % 1.0 != 0.0:
+        return np.nan
+    return a**b
+
+
+@numba.njit({_OPTIONS})
 def _to_monthly_cf(q):
     """to_monthly_cf(q), the NumPy backend's emitted form for one lane."""
     return _where(q >= 1, 1.0, -np.expm1(np.log1p(-_where(q >= 1, 0.0, q)) / 12))
@@ -247,6 +256,7 @@ _CALLS: Final = {
     "minimum": "np.minimum",
     "maximum": "np.maximum",
     "abs": "np.abs",
+    "isnan": "np.isnan",  # no formula function: the test of a comparison (fault)
 }
 _BINOPS: Final = {
     "add": "+",
@@ -705,7 +715,7 @@ class _Generator:
         b = self.expr(b_node, ctx)
         if self.kind(b_node) != "float":
             b = f"float({b})"
-        return f"({a} ** {b})"
+        return f"_power({a}, {b})" if raises_infinity(node) else f"({a} ** {b})"
 
     def call(self, node: ir.Call, args: list[str]) -> str:
         """The NumPy backend's emitted form of each formula function, for one lane."""
@@ -768,14 +778,14 @@ class _Generator:
 
     # ------------------------------------------------------------------ statements
     def store(self, name: str, row: str, value_node: ir.Node, ctx: _Ctx) -> list[str]:
-        """``V_x[row, p, s] = <value>`` after the check that no division by zero reaches the
-        value and the checked reads it needs; an Int variable takes a float value as NumPy's
-        assignment casts it, truncated."""
+        """``V_x[row, p, s] = <value>`` after the check that nothing at fault reaches the value
+        (``fault``) and the checked reads it needs; an Int variable takes a float value as
+        NumPy's assignment casts it, truncated."""
         self.pre = []
-        zero = zero_division(value_node)
-        if zero is not None:
-            holds = self.expr(zero, ctx)
-            pos = self.check("zero", zero, ctx, (division_text(value_node),))
+        at_fault = fault(value_node)
+        if at_fault is not None:
+            holds = self.expr(at_fault, ctx)
+            pos = self.check("fault", at_fault, ctx, (fault_text(value_node),))
             self.pre += [f"if {holds}:", f"    _flag({pos}, {_i64(0)}, p, s, E_pos, E_lo, E_hi)"]
         value = self.expr(value_node, ctx)
         if self.vars[name].unit == units.INT and self.kind(value_node) == "float":

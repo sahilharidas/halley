@@ -6,10 +6,11 @@ when.
 
 ## 0.2.2 (unreleased)
 
-Halley 0.2.1 still ran four kinds of model without an error or a warning and gave a wrong
-number, or skipped a check, on both backends (its known limitations, below, list three of them).
-So did 0.2.0, and 0.1.0, which has the NumPy backend only. Each is now an error that points at the
-model's source. No shipped product uses one: their values, IR hashes and run ids do not move.
+Halley 0.2.1 still ran eight kinds of model without an error or a warning and gave a wrong
+number, or skipped a check (its known limitations, below, list three of them). One is on the NumPy
+backend only, the others are on both. So it was in 0.2.0, and in 0.1.0, which has the NumPy backend
+only. Each now gives the right number or stops with an error that points at the model's source. No
+shipped product uses one: their values, IR hashes and run ids do not move.
 
 ### Models 0.2.1 computed wrongly, now errors
 
@@ -33,15 +34,39 @@ model's source. No shipped product uses one: their values, IR hashes and run ids
   policies, the variable and the division, as it already did for `//` and `%`. A division whose
   result is discarded still does not count, so guard the divisor:
   `where(self.mp.k > 0, minimum(self.mp.prem / self.mp.k, self.mp.prem), self.mp.prem)`.
+- Zero to a negative power is a division by zero too, and its infinity went the same way: for a `k`
+  of 0, `minimum((1.0 * self.mp.k) ** -1, 1.0)` was 1. So did that of `ann_spot()` for a discount
+  factor of 0. The same RunError stops the run, and the same guard lets the formula through:
+  `where(self.mp.k > 0, minimum((1.0 * self.mp.k) ** -1, 1.0), 1.0)`.
 - `fwd_rate()`, `ann_fwd()` and `ann_spot()` divide by their second argument, and the same check
   covers them. `ann_spot(self.df(t), t)` in a variable that starts at t = 0 was 0 there, for a
   `df` of 1; it now stops the run, and needs the guard its description asks for:
   `where(t > 0, ann_spot(self.df(t), t), 0.0)`.
+- A comparison with a NaN is false whatever it asks (`!=` is true). For an `x` of -1,
+  `where(log(self.mp.x) < 0.0, 1.0, 0.0)` was 0, and so was
+  `where(log(self.mp.x) >= 0.0, 1.0, 0.0)`. The run now stops with a RunError naming the policies,
+  the variable and the comparison. `log()`, `sqrt()` and a fractional power give a NaN for a
+  negative number, and so does an infinity less another, as in `exp(x) - exp(x)` for an `x` of 800.
+  A comparison whose result is discarded does not count, so guard it:
+  `where(self.mp.x > 0.0, where(log(self.mp.x) < 0.0, 1.0, 0.0), 0.0)`. A comparison of a value
+  with itself, `x != x`, is the usual test for a NaN and runs as before.
+- A fractional power of minus infinity, which `log(0.0)` is, was plus infinity, so for a `k` of 0
+  `minimum(log(1.0 * self.mp.k) ** 0.7, 5.0)` was 5. It is a NaN now, like that of any negative
+  number, and stops the run where a variable stores it or a comparison reads it. A square root,
+  `** 0.5`, was a NaN on the NumPy backend already, mostly, but not on the Numba backend.
 - Of two tables, or two scenario inputs, declared under one name, the last was used, and the
   bounds and rules of the other were never checked. With a table `rate` whose column is declared
   `le=1.0` and a second `rate` without a bound, a rate of 5 was read without a word. This is a
   BuildError at the class, naming the table or the scenario input. One declaration listed twice is
   still one.
+
+### Formulas 0.2.1 computed wrongly, now right
+
+- On the NumPy backend, whole-number literals that a `where()` chooses between, raised to a literal
+  power, wrapped past 2**63 without a word: `where(self.mp.k > 1, 10, 2) ** 40` was -5.0e18 for a
+  `k` of 2, where 1e40 is right. They are raised as floats now, as the Numba backend raised them
+  already. Such a model stores other values on the NumPy backend under the run id it had before (the
+  identity holds the IR, which is unchanged), so compare its runs with older ones by their values.
 
 ### Also fixed
 
@@ -52,8 +77,21 @@ model's source. No shipped product uses one: their values, IR hashes and run ids
   RunError above on both. A table key such as `12 // (t - 1)` in the branch that `where()`
   discards is 0 at t = 1 on both backends, and stops the run if the table has no key 0, as in an
   ordinary formula over the months; the NumPy backend read key 12 there.
-- A variable that stores the infinity or NaN of a `/` by zero stopped the run as "x is not finite".
-  The message now names the division: "x divides by zero in (mp.prem / mp.k)".
+- Both treat a power of two such numbers alike as well. On the NumPy backend, zero to a negative
+  power or a result too large for a float stopped the run with Python's exception, even in the
+  branch that `where()` discards, so `where(t > 3, (1.0 * (t - 3)) ** -1, 0.0)` inside a recursion
+  ran on the Numba backend only. A negative number to a fractional power was a complex number, and
+  its real part was stored: `(1.0 * (t - 3)) ** 0.5` inside a recursion was 8.7e-17 at t = 1, with
+  no more than NumPy's ComplexWarning. Each is now the infinity or the NaN it is in an array.
+- On the NumPy backend, whole-number literals to a negative literal power, as in
+  `where(self.mp.k > 1, 2, 4) ** -1`, stopped the run with "Integers to negative integer powers are
+  not allowed". They run, as on the Numba backend.
+- `recompute` and `explain` failed with a ValueError for a variable that reads a table at a key from
+  a `//` or `%` by zero in the branch that `where()` discards, and for
+  `where(self.mp.k > 1, 2, 0.5) ** -1`. They give the run's values.
+- A variable that stores the infinity or NaN of a `/` by zero, or of zero to a negative power,
+  stopped the run as "x is not finite". The message now names the division:
+  "x divides by zero in (mp.prem / mp.k)".
 - On Windows, processes that built one new model on the Numba backend at the same moment could
   fail, with a BuildError that the backend "cannot write its module" or with a bare
   PermissionError. A process that comes second now uses the file the first one wrote. Each such
@@ -63,31 +101,47 @@ model's source. No shipped product uses one: their values, IR hashes and run ids
 ### Run times
 
 - The shipped projections run as fast as before. The generated code of the term products and the
-  three annuities takes between 0.98 and 1.01 times as long as in 0.2.1 on either backend, which is
-  as close as two runs of the same code come.
+  three annuities takes between 0.97 and 1.06 times as long as in 0.2.1 on either backend; 0.2.1
+  timed against itself in the same way takes between 0.95 and 1.02 times as long.
 - An aggregation stage takes about 6 ms longer on the NumPy backend, for one group over 655 months
   (its generated code takes 13 to 14 ms, up from 8), and 0.02 ms longer on the Numba backend. The
   whole run of such a stage takes 0.4 to 0.8 seconds.
-- A recursion that does little but divide pays most: one made for the purpose took 1.31 times as
-  long on the NumPy backend and 1.05 times on the Numba backend.
-- The generated code of a model that divides is new, so its first build on the Numba backend
-  compiles its kernels again.
+- A check adds about 4 microseconds to each month of a recursion on the NumPy backend, and it
+  computes what it tests a second time: a divisor, the base of a negative power, a side of a
+  comparison that could be a NaN. A fractional power of a `log()`, an `exp()` or another power is
+  tested for minus infinity, which costs as much but computes nothing twice. All this shows only
+  where a formula does little else. Models made for the purpose, with 300 policies over 360 months,
+  took this many times as long as in 0.2.1:
+
+  | Model | NumPy | Numba |
+  | --- | --- | --- |
+  | a recursion that only divides | 2.4 | 1.05 |
+  | a recursion that only raises to a negative power | 1.4 | 1.03 |
+  | a recursion that only compares a `log()` | 1.7 | 1.7 |
+  | a recursion that only takes the root of an `exp()` | 1.3 | 1.0 |
+  | a lapse rate divided by `1.0 + exp(x)` | 1.3 to 1.6 | 1.1 |
+
+- The module that the Numba backend generates is new for every model, so the first build there
+  compiles the model's kernels again.
 
 ### Known limitations
 
 The list under 0.2.0 still holds, but for its item on the exceptions of the NumPy backend's
-Python arithmetic, of which the first item here is what remains.
+Python arithmetic: a division or a power of two plain Python numbers now gives on the NumPy
+backend what it gives on the Numba backend.
 
-- A power of two plain Python numbers in the NumPy backend's code that Python refuses, zero to a
-  negative power or a result too large for a float, is a RunError reporting Python's exception
-  there, even in the discarded branch of a `where()`, as in
-  `where(t > 3, (1.0 * (t - 3)) ** -1, 0.0)` inside a recursion. The Numba backend runs that
-  formula.
-- An infinity or a NaN that comes from anything but a division still stops the run only where a
-  variable stores it. `minimum((1.0 * self.mp.k) ** -1, 1.0)` is 1 for a policy whose `k` is 0, and
-  `log(0.0)` is below every number, without a word. Guard such a formula with a `where()`.
-- `recompute` and `explain` of a variable that reads a table at a key from a `//` or `%` by zero,
-  in the branch that `where()` discards, fail with a ValueError. The run itself is right.
+- An infinity that no division gives, from `log(0.0)` or from a result above 1.8e308, stops the
+  run only where a variable stores it. Beside an ordinary number it counts as what it stands for:
+  `minimum(-log(1.0 - q), 5.0)` is 5 for a `q` of 1, which is right. But two results above 1.8e308
+  are one and the same infinity, so `where(exp(2.0 * x) > exp(x), 1.0, 0.0)` is 0 for an `x` of 800,
+  where 1 is right, and such a result scaled back down is lost: `exp(700.0) / exp(710.0)` is 0,
+  where 4.5e-5 is right. Work with the exponents there, as in `exp(700.0 - 710.0)`.
+- `+`, `-` and `*` of whole numbers (Int) are done in int64 and wrap past 2**63 (9.2e18) without a
+  word: `1.0 * (self.mp.k * self.mp.k * self.mp.k)` is -1.07e17 for a `k` of 2,000,000,000, where
+  8e27 is right. Make each a float first:
+  `(1.0 * self.mp.k) * (1.0 * self.mp.k) * (1.0 * self.mp.k)`. Between `t` and literals inside a
+  recursion the NumPy backend computes in Python's integers, which do not wrap, so there the
+  backends differ past 2**63.
 
 ## 0.2.1 (2026-12-31)
 

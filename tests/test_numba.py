@@ -104,6 +104,7 @@ from halley.runtime import within
 from halley.runtime.run import backend_identity
 from models import (
     MEMBERS,
+    NANS,
     SIMPLE_SCHEMA,
     VAL,
     ZERO_DIVISORS,
@@ -114,6 +115,7 @@ from models import (
     Guarded,
     HalfFees,
     Indexed,
+    Infinite,
     IntPowers,
     Inverted,
     Margin,
@@ -517,6 +519,7 @@ def test_the_formulas_0_2_0_computed_wrongly(tmp_path: Path) -> None:
         "flows": (Flows, simple_model_points()),
         "attached": (Attached, simple_model_points()),
         "guarded": (Guarded, k_points(0, 2, 3)),
+        "infinite": (Infinite, k_points(0, 1)),
         "half-fees": (HalfFees, simple_model_points()),
     }
     for case, (model, points) in cases.items():
@@ -1111,10 +1114,10 @@ def test_a_key_that_leaves_its_table(
 
 @pytest.mark.parametrize(
     ("model", "ks", "variable", "message"),
-    ZERO_DIVISORS,
-    ids=[f"{case[0].__name__}.{case[2]}" for case in ZERO_DIVISORS],
+    ZERO_DIVISORS + NANS,
+    ids=[f"{case[0].__name__}.{case[2]}" for case in ZERO_DIVISORS + NANS],
 )
-def test_a_division_by_zero(
+def test_a_division_by_zero_or_a_nan(
     model: type[Product], ks: tuple[int, ...], variable: str, message: str, tmp_path: Path
 ) -> None:
     err = same_error(

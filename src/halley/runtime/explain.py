@@ -17,7 +17,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from halley import ir
-from halley.codegen.numpy_backend import ARRAY, SCALAR, ZERO_D, float_power, value_kind
+from halley.codegen.numpy_backend import ARRAY, SCALAR, ZERO_D, value_kind
 from halley.errors import HalleyError, Loc
 from halley.runtime.run import RunResult
 
@@ -161,10 +161,8 @@ class Lane:
             a = self.eval(node.a, t, step)
             b = self.eval(node.b, t, step)
             if node.op == "pow":
-                if float_power(node):
-                    a = float(a)  # an integer literal to an Int power, raised as a float
                 return _pow(
-                    a,
+                    float(a),  # a whole number too, as the generated code raises it
                     b,
                     _array_power(node.a, node.b, step),
                     array_exponent=value_kind(node.b, step) == ARRAY,
@@ -192,9 +190,14 @@ def _array_power(base: ir.Node, exponent: ir.Node, step: bool) -> bool:
     return ke != ARRAY and (kb != SCALAR or ke == ZERO_D)
 
 
+_DIVISIONS = {"truediv": np.true_divide, "floordiv": np.floor_divide, "mod": np.remainder}
+
+
 def _binary(op: str, a: Any, b: Any) -> Any:
-    """A binary operator on two lane values in Python arithmetic, which agrees with NumPy's
-    element loops bit for bit except for the powers :func:`_pow` routes through NumPy."""
+    """A binary operator other than ``**`` (:func:`_pow`) on two lane values in Python
+    arithmetic, which agrees with NumPy's element loops bit for bit. A division by zero is
+    NumPy's, as in the generated code: 0 for ``//`` and ``%``, so a table key from one reads the
+    table at 0, and an infinity or NaN for ``/``."""
     try:
         if op == "add":
             return a + b
@@ -208,8 +211,6 @@ def _binary(op: str, a: Any, b: Any) -> Any:
             return a // b
         if op == "mod":
             return a % b
-        if op == "pow":
-            return a**b
         if op == "lt":
             return a < b
         if op == "le":
@@ -226,8 +227,9 @@ def _binary(op: str, a: Any, b: Any) -> Any:
             return bool(a) and bool(b)
         if op == "or":
             return bool(a) or bool(b)
-    except ZeroDivisionError:
-        return math.nan  # a discarded where() branch may divide by zero
+    except ZeroDivisionError:  # a discarded where() branch may divide by zero
+        with np.errstate(all="ignore"):
+            return _DIVISIONS[op](a, b).item()
     raise HalleyError(f"unknown operator {op}")
 
 
@@ -246,10 +248,10 @@ def _pow(a: Any, b: Any, array_power: bool, array_exponent: bool = False) -> Any
     then ``np.power`` on one-element arrays, which takes no fast path and runs the loop NumPy
     dispatches to on this machine, the C library's pow where NumPy has no vectorised power
     (Windows, Linux without AVX-512) and NumPy's own kernel where it has (an AVX-512 Linux
-    machine), so the interpreter and the batch take one kernel. Otherwise the power is Python's
-    ``**``, libm's pow, as the generated code's is for a scalar base with a scalar exponent
+    machine), so the interpreter and the batch take one kernel. Otherwise the power is a NumPy
+    float's, libm's pow, as the generated code's is for a scalar base with a scalar exponent
     (``T_mort__q[0, 3] ** 0.5`` for a constant-key lookup, ``(t / 12) ** 0.5`` inside a
-    recursive component); an Int base to an Int exponent stays Python's exact integer power.
+    recursive component): Python's ``**`` raises an exception where that gives an infinity.
 
     An array exponent is the power loop in the generated code only when the batch's shapes do
     not take it to the fast path (:func:`~halley.codegen.numpy_backend.value_kind`). An
@@ -265,13 +267,14 @@ def _pow(a: Any, b: Any, array_power: bool, array_exponent: bool = False) -> Any
     and this interpreter agrees with the backend to the same tolerance, bit for bit only with a
     batch that took the loop.
     """
-    if array_power:
-        with np.errstate(all="ignore"):  # the generated code runs under the same errstate
+    if a == -math.inf and b % 1 != 0:
+        return math.nan  # as the generated code's _power
+    with np.errstate(all="ignore"):  # the generated code runs under the same errstate
+        if array_power:
             return (np.array([a]) ** b).item()
-    if array_exponent and (isinstance(a, float) or isinstance(b, float)):
-        with np.errstate(all="ignore"):
+        if array_exponent:
             return np.power(np.array([a]), np.array([b])).item()
-    return _binary("pow", a, b)
+        return (np.float64(a) ** b).item()
 
 
 def _ufunc(fn: str, x: Any) -> Any:
@@ -279,7 +282,8 @@ def _ufunc(fn: str, x: Any) -> Any:
     batch's arrays, on a one-element contiguous array so that NumPy dispatches as it does for
     the batch (its own vectorised ``exp`` and ``log`` where this machine has them, the C
     library's otherwise), so that ``exp`` and friends agree with the backend bit for bit."""
-    return getattr(np, fn)(np.array([x], dtype=np.float64)).item()
+    with np.errstate(all="ignore"):
+        return getattr(np, fn)(np.array([x], dtype=np.float64)).item()
 
 
 def _call(fn: str, args: list[Any], kinds: list[str]) -> Any:

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import sys
 import tomllib
 from pathlib import Path
@@ -43,6 +44,7 @@ from halley.products.term_assurance import VALUATION_DATE, TermAssurance
 from halley.runtime import recompute, within
 from halley.runtime.run import backend_identity
 from models import (
+    NANS,
     POWER_DEN,
     SHARES,
     SIMPLE_SCHEMA,
@@ -55,6 +57,7 @@ from models import (
     Guarded,
     HalfFees,
     Indexed,
+    Infinite,
     IntPowers,
     Inverted,
     Margin,
@@ -423,9 +426,28 @@ def test_a_division_by_zero_stops_the_run(
     model: type[Product], ks: tuple[int, ...], variable: str, message: str, tmp_path: Path
 ) -> None:
     """``//`` and ``%`` by zero give 0 in NumPy, which nothing after them can tell from a right
-    0, and ``/`` an infinity, which a comparison or ``minimum()`` hides: the run stops with the
-    variable, the division and the policies, of the first month that fails inside a recursion. A
-    divisor without a lane axis names no policies there."""
+    0, and ``/`` and zero to a negative power an infinity, which a comparison or ``minimum()``
+    hides: the run stops with the variable, the division and the policies, of the first month
+    that fails inside a recursion. A divisor without a lane axis names no policies there."""
+    assert_stops(model, ks, variable, message, tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("model", "ks", "variable", "message"),
+    NANS,
+    ids=[f"{case[0].__name__}.{case[2]}" for case in NANS],
+)
+def test_a_nan_stops_the_run(
+    model: type[Product], ks: tuple[int, ...], variable: str, message: str, tmp_path: Path
+) -> None:
+    """A comparison with a NaN is false whatever it asks, and nothing after it can tell: the run
+    stops at the comparison. A NaN that no comparison reads is stopped where it is stored."""
+    assert_stops(model, ks, variable, message, tmp_path)
+
+
+def assert_stops(
+    model: type[Product], ks: tuple[int, ...], variable: str, message: str, tmp_path: Path
+) -> None:
     with pytest.raises(RunError) as info:
         run(
             build(model),
@@ -456,11 +478,47 @@ def test_a_division_by_zero_that_is_discarded_does_not_count(tmp_path: Path) -> 
         "cheap": [[0] + [1] * 6, [0] * 7, [0] + [1] * 6],
         "paid": [[0, 0, 0, 12, 18, 22, 25]] * 3,
         "spot": [[0, 0, 0, 4095, 63, 15, 7]] * 3,
+        "spot_once": [[0, 0, 0, 0, -0.875, -0.875, -0.875]] * 3,
+        "inverse": [[0] * 7, [0] + [1 / 2] * 6, [0] + [1 / 3] * 6],
+        "halved": [[0, 0, 0, 0, 0, 0.5, 0.25]] * 3,
+        "huge": [[0, 1, 2, 3, 4, 5, 6]] * 3,
+        "rooted": [[0, 0, 0, 0, 0, 0, 1]] * 3,
+        "settled": [[0] * 7, [0] + [1] * 6, [0] * 7],
+        "nested": [[0] + [3] * 6, [0] + [2] * 6, [0] + [1] * 6],
+        "asked": [[0] + [-1] * 6, [0] + [1] * 6, [0] + [1] * 6],
+        "missing": [[0] + [-1] * 6, [0] + [1] * 6, [0] + [1] * 6],
     }
     for name, lanes in want.items():
         for pid, lane in zip(res.ids, lanes, strict=True):
             assert res.lane(name, pid).tolist() == lane, (name, pid)
             assert [recompute(res, pid, name, t) for t in range(7)] == lane, (name, pid)
+
+
+def test_an_infinity_counts_as_the_number_it_stands_for(tmp_path: Path) -> None:
+    """``log(0.0)`` and a result too large for a float give an infinity, which compares with an
+    ordinary number, caps and divides as they would, so the run goes on and is right."""
+    res = run(
+        build(Infinite),
+        model_points=k_points(0, 1),
+        settings=RunSettings(valuation_date=VAL),
+        run_dir=tmp_path / "infinite",
+    )
+    want = {
+        "lapsed": (0.5, 0.0),
+        "force": (5.0, 0.0),
+        "above": (0.0, 1.0),
+        "capped": (0.0, 9.0),
+        "squared": (9.0, 0.0),
+    }
+    for name, values in want.items():
+        for pid, value in zip(res.ids, values, strict=True):
+            assert res.lane(name, pid)[1:].tolist() == [value] * 6, (name, pid)
+    survival = [math.exp(-((t / 12) ** 1.5)) for t in range(7)]
+    assert res.lane("survival", "S00").tolist() == pytest.approx(survival, rel=1e-14)
+    for pid in res.ids:
+        for name in (*want, "survival"):
+            for t in range(7):
+                assert recompute(res, pid, name, t) == res.lane(name, pid)[t], (name, pid, t)
 
 
 def test_a_table_named_path_stays_in_the_run_identity(tmp_path: Path) -> None:
@@ -653,8 +711,8 @@ def test_an_integer_literal_to_an_int_power_is_a_float_power(tmp_path: Path) -> 
     """``2 ** t`` is a Factor, raised as a float: NumPy's int64 power wrapped past 2**63
     (``2 ** 63`` was -9.2e18 and ``2 ** 64`` 0.0 over the month column) and refused a negative
     exponent, and ``-2 ** t``, as the generated code spelled ``(-2) ** t``, was ``-(2 ** t)``.
-    Whole mode, a recursion, a base of literals and a variable without a time dimension; the
-    interpreter agrees with every stored value."""
+    ``where(c, 3, 2) ** 70`` wrapped in the same way. Whole mode, a recursion, a base of literals
+    and a variable without a time dimension; the interpreter agrees with every stored value."""
     res = run(
         build(IntPowers),
         model_points=simple_model_points(rem_m=70),
@@ -664,6 +722,7 @@ def test_an_integer_literal_to_an_int_power_is_a_float_power(tmp_path: Path) -> 
     graph = res.graph
     assert graph is not None
     names = ("whole", "stepped", "halves", "signs", "chosen", "chosen_stepped")
+    names += ("fixed", "fixed_stepped", "fixed_inverse")
     for pid in res.ids:
         for name in names:
             lane = res.lane(name, pid)

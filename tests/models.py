@@ -53,7 +53,7 @@ from halley import (
     var,
     where,
 )
-from halley.authoring import exp, int_field, maximum, minimum
+from halley.authoring import exp, int_field, log, maximum, minimum, sqrt
 from halley.authoring.contracts import PROFIT_BUCKETS, group_schema
 
 VAL = dt.date(2027, 1, 1)
@@ -146,7 +146,8 @@ class IntPowers(Product):
     month column (whole mode), inside a forward recursion (where ``t`` is a Python int), to a
     negative exponent, from a negative base, from a base built of integer literals alone in both
     modes, and in a variable without a time dimension. Over 70 months ``2 ** t`` and ``3 ** t``
-    pass 2**63, where NumPy's int64 power wraps without a word."""
+    pass 2**63, where NumPy's int64 power wraps without a word. The same base to a literal power
+    is a plain number to the checker."""
 
     model_point = SIMPLE_SCHEMA
 
@@ -175,6 +176,18 @@ class IntPowers(Product):
         return self.chosen_stepped(t - 1) * 0 + where(t > 3, 3, 2) ** t  # type: ignore[operator]
 
     @var
+    def fixed(self, t: Int) -> Factor:
+        return where(t > 3, 3, 2) ** 70  # type: ignore[return-value]
+
+    @var(init=1.0)
+    def fixed_stepped(self, t: Int) -> Factor:
+        return self.fixed_stepped(t - 1) * 0 + where(t > 3, 3, 2) ** 70
+
+    @var
+    def fixed_inverse(self, t: Int) -> Factor:
+        return where(t > 3, 3, 2) ** -2  # type: ignore[return-value]
+
+    @var
     def scalar(self) -> Factor:
         return 2**self.run.horizon  # type: ignore[operator]
 
@@ -187,7 +200,8 @@ def int_powers_expected(name: str, t: int) -> float:
         return 2.0**-t
     if name == "signs":
         return (-2.0) ** t
-    return (3.0 if t > 3 else 2.0) ** t
+    exponent = {"fixed": 70, "fixed_stepped": 70, "fixed_inverse": -2}.get(name, t)
+    return (3.0 if t > 3 else 2.0) ** exponent
 
 
 class Indexed(Product):
@@ -1258,9 +1272,10 @@ def k_points(*ks: int, rem_m: int = 6) -> Any:
 
 
 class Guarded(Product):
-    """Divisions by zero that no value comes from: in the branch ``where()`` discards, beside an
-    operand of ``&`` or ``|`` that settles the result, and of two plain numbers in a recursion
-    (``t - 2`` at t = 2)."""
+    """Divisions by zero, and powers and logarithms without a value, that no value comes from: in
+    the branch ``where()`` discards, beside an operand of ``&`` or ``|`` that settles the result,
+    and of two plain numbers in a recursion (``t - 2`` at t = 2), where Python would raise an
+    exception or give a complex number."""
 
     model_point = SIMPLE_SCHEMA
 
@@ -1300,6 +1315,112 @@ class Guarded(Product):
     @var(init=0.0)
     def spot(self, t: Int) -> Rate[Annual]:
         return where(t > 2, ann_spot(0.5, t - 2), self.spot(t - 1))
+
+    @var(init=0.0)
+    def spot_once(self, t: Int) -> Rate[Annual]:
+        return where(t == 4, ann_spot(1.0 * (t - 2), t), self.spot_once(t - 1))  # type: ignore[operator]
+
+    @var
+    def inverse(self, t: Int) -> Factor:
+        return where(self.mp.k > 0, (1.0 * self.mp.k) ** -1, 0.0)
+
+    @var(init=0.0)
+    def halved(self, t: Int) -> Factor:
+        return where(t > 4, (2.0 * (t - 4)) ** -1, self.halved(t - 1))  # type: ignore[operator]
+
+    @var(init=0.0)
+    def huge(self, t: Int) -> Factor:
+        return self.huge(t - 1) + where(t > 9, (1e200 * t) ** t, 1.0)  # type: ignore[operator]
+
+    @var(init=0.0)
+    def rooted(self, t: Int) -> Factor:
+        return self.rooted(t - 1) + where(t > 4, (1.0 * (t - 5)) ** 0.5, 0.0)  # type: ignore[operator]
+
+    @var
+    def settled(self, t: Int) -> Factor:
+        k = self.mp.k
+        return where((k > 0) & (log(1.0 * (k - 1)) < 0.5), 1.0, 0.0)  # type: ignore[return-value]
+
+    @var
+    def nested(self, t: Int) -> Factor:
+        k = self.mp.k
+        return where(k > 0, where(sqrt(1.0 * (k - 1)) > 1.2, 1.0, 2.0), 3.0)  # type: ignore[return-value]
+
+    @var
+    def asked(self, t: Int) -> Factor:
+        x = log(1.0 * (self.mp.k - 1))
+        return where(x != x, -1.0, 1.0)  # type: ignore[return-value]
+
+    @var
+    def missing(self, t: Int) -> Factor:
+        x = log(1.0 * self.mp.k) ** 0.7
+        return where(x != x, -1.0, 1.0)  # type: ignore[return-value]
+
+
+class Infinite(Product):
+    """Infinities from ``log(0.0)`` and from results too large for a float. Beside an ordinary
+    number each is what it stands for, so for a ``k`` of 0 and 1 every variable is right."""
+
+    model_point = SIMPLE_SCHEMA
+
+    @var
+    def lapsed(self, t: Int) -> Factor:
+        return 1.0 / (1.0 + exp(1000.0 * self.mp.k))
+
+    @var
+    def force(self, t: Int) -> Factor:
+        return minimum(-log(1.0 * self.mp.k), 5.0)
+
+    @var
+    def above(self, t: Int) -> Factor:
+        return where(exp(1000.0 * self.mp.k) > 3.0, 1.0, 0.0)  # type: ignore[return-value]
+
+    @var
+    def capped(self, t: Int) -> Factor:
+        return minimum((1e200 * self.mp.k) ** 2, 9.0)
+
+    @var
+    def squared(self, t: Int) -> Factor:
+        return minimum(log(1.0 * self.mp.k) ** where(self.mp.k < 5, 2.0, 0.5), 9.0)
+
+    @var(domain="state")
+    def survival(self, t: Int) -> Factor:
+        return exp(-exp(1.5 * log(t / 12)))
+
+
+RATE = Table("rate", keys=(Key("n", lo=0, hi=12),), columns=(Column("v", "Factor"),))
+
+
+def rate_table() -> Any:
+    return pa.table({"n": pa.array(range(13), pa.int64()), "v": [n / 8 for n in range(13)]})
+
+
+class KeyedByK(Product):
+    """A table key and an ``at()`` month that divide by zero in the branch ``where()`` discards:
+    both backends read them at 0."""
+
+    model_point = SIMPLE_SCHEMA
+    assumption_tables = (RATE,)
+
+    @var
+    def whole(self, t: Int) -> Factor:
+        return where(self.mp.k > 0, self.tables.rate[12 // self.mp.k], 0.5)
+
+    @var(init=0.0)
+    def stepped(self, t: Int) -> Factor:
+        return self.stepped(t - 1) + where(t > 2, self.tables.rate[t % (t - 2)], 0.25)
+
+    @var
+    def month(self, t: Int) -> Factor:
+        return where(self.mp.k > 0, at(self.stepped, t % self.mp.k), 0.0)
+
+
+KEYED_BY_K = {
+    "whole": [[0.0] + [0.5] * 6, [0.0] + [0.75] * 6, [0.0] + [0.5] * 6],
+    "stepped": [[0.0, 0.25, 0.5, 0.5, 0.5, 0.75, 1.0]] * 3,
+    "month": [[0.0] * 7, [0.0, 0.25, 0.0, 0.25, 0.0, 0.25, 0.0], [0.0, 0.25, 0.5] * 2 + [0.0]],
+}
+"""What :class:`KeyedByK` stores for a ``k`` of 0, 2 and 3 over six months."""
 
 
 class PhaseByK(Product):
@@ -1429,6 +1550,67 @@ class RunRatio(Product):
         return minimum(1.0 / (self.run.horizon - 6), 1.0)
 
 
+class PoweredByK(Product):
+    """The infinity that zero to a negative power gives, turned into an ordinary number by the
+    formula that reads it. Each variable raises a zero for a ``k`` of its own."""
+
+    model_point = SIMPLE_SCHEMA
+
+    @var
+    def counted(self, t: Int) -> Factor:
+        return minimum(0.0 ** (self.mp.k - 1), 1.0)  # type: ignore[operator]
+
+    @var
+    def capped(self, t: Int) -> Factor:
+        return minimum((1.0 * (self.mp.k - 1)) ** -1, 1.0)
+
+    @var
+    def compared(self, t: Int) -> Factor:
+        return where((1.0 * (self.mp.k - 2)) ** (-t) > 0.5, 1.0, 0.0)  # type: ignore[return-value]
+
+    @var
+    def chosen(self, t: Int) -> Factor:
+        return minimum(where(self.mp.k == 3, 0, 10) ** -1, 1.0)  # type: ignore[return-value]
+
+    @var
+    def spot(self, t: Int) -> Rate[Annual]:
+        return minimum(ann_spot(1.0 * (self.mp.k - 4), 12), 1.0)
+
+    @var
+    def spot_by_month(self, t: Int) -> Rate[Annual]:
+        return minimum(ann_spot(where(self.mp.k == 5, 0.0, 1.0), t), 1.0)
+
+
+class SteppedByPower(Product):
+    """A recursion, which stops at the first month a zero is raised."""
+
+    model_point = SIMPLE_SCHEMA
+
+    @var(init=0.0)
+    def x(self, t: Int) -> Factor:
+        return self.x(t - 1) + minimum((1.0 * (self.mp.k - t)) ** -1, 1.0)
+
+
+class SteppedPower(Product):
+    """Two plain numbers in a recursion, where Python refuses the power and Numba does not."""
+
+    model_point = SIMPLE_SCHEMA
+
+    @var(init=0.0)
+    def x(self, t: Int) -> Factor:
+        return self.x(t - 1) + minimum((1.0 * (t - 3)) ** -1, 1.0)  # type: ignore[operator]
+
+
+class RunPower(Product):
+    """Two plain numbers in a variable without a time dimension, at a horizon of 6."""
+
+    model_point = SIMPLE_SCHEMA
+
+    @var
+    def x(self) -> Factor:
+        return minimum((1.0 * (self.run.horizon - 6)) ** -1, 1.0)  # type: ignore[operator]
+
+
 ZERO_DIVISORS: list[tuple[type[Product], tuple[int, ...], str, str]] = [
     (PhaseByK, (0, 2, 0), "phase", "phase divides by zero in (t % mp.k); policies S00, S02"),
     (
@@ -1478,5 +1660,210 @@ ZERO_DIVISORS: list[tuple[type[Product], tuple[int, ...], str, str]] = [
     (SharedRatio, (1, 1), "x", "x divides by zero in (1.0 / (t - 3)); policies S00, S01"),
     (SteppedRatio, (1, 1), "x", "x divides by zero in (1.0 / (t - 3))"),
     (RunRatio, (1, 1), "x", "x divides by zero in (1.0 / (run.horizon - 6))"),
+    (
+        PoweredByK,
+        (0, 9),
+        "counted",
+        "counted divides by zero in (0.0 ** (mp.k - 1)); policies S00",
+    ),
+    (
+        PoweredByK,
+        (9, 1),
+        "capped",
+        "capped divides by zero in ((1.0 * (mp.k - 1)) ** -1); policies S01",
+    ),
+    (
+        PoweredByK,
+        (2, 9),
+        "compared",
+        "compared divides by zero in ((1.0 * (mp.k - 2)) ** (-t)) or compares a NaN in "
+        "(((1.0 * (mp.k - 2)) ** (-t)) > 0.5); policies S00",
+    ),
+    (
+        PoweredByK,
+        (9, 3),
+        "chosen",
+        "chosen divides by zero in (where((mp.k == 3), 0, 10) ** -1); policies S01",
+    ),
+    (
+        PoweredByK,
+        (4, 9),
+        "spot",
+        "spot divides by zero in ann_spot((1.0 * (mp.k - 4)), 12); policies S00",
+    ),
+    (
+        PoweredByK,
+        (9, 5),
+        "spot_by_month",
+        "spot_by_month divides by zero in ann_spot(where((mp.k == 5), 0.0, 1.0), t); policies S01",
+    ),
+    (
+        SteppedByPower,
+        (4, 2, 5),
+        "x",
+        "x divides by zero in ((1.0 * (mp.k - t)) ** -1); policies S01",
+    ),
+    (SteppedPower, (1, 1), "x", "x divides by zero in ((1.0 * (t - 3)) ** -1)"),
+    (RunPower, (1, 1), "x", "x divides by zero in ((1.0 * (run.horizon - 6)) ** -1)"),
 ]
 """A model, its policies' ``k``, the variable that fails and the whole message."""
+
+
+class NanByK(Product):
+    """A NaN read by a comparison, which is then false whatever it asks (``!=`` is true). Each
+    variable meets one for a ``k`` of its own."""
+
+    model_point = SIMPLE_SCHEMA
+
+    def sign(self, k: int) -> Factor:
+        return where(self.mp.k == k, -1.0, 1.0)  # type: ignore[return-value]
+
+    @var
+    def logged(self, t: Int) -> Factor:
+        return where(log(self.sign(0)) < 0.5, 1.0, 0.0)  # type: ignore[return-value]
+
+    @var
+    def rooted(self, t: Int) -> Factor:
+        return where(self.sign(1) ** 0.5 >= 0.0, 1.0, 0.0)  # type: ignore[return-value]
+
+    @var
+    def cancelled(self, t: Int) -> Factor:
+        big = exp(-1000.0 * self.sign(2))
+        return where(big - big == 0.0, 1.0, 0.0)  # type: ignore[return-value]
+
+    @var
+    def unequal(self, t: Int) -> Factor:
+        return where(1.0 * self.mp.k != sqrt(self.sign(3)), 1.0, 0.0)  # type: ignore[return-value]
+
+
+class BothByK(Product):
+    """Two operands of ``&`` without a value. The false that each gives would settle the other."""
+
+    model_point = SIMPLE_SCHEMA
+
+    @var
+    def x(self, t: Int) -> Factor:
+        k = self.mp.k
+        return where((log(1.0 * (k - 1)) < 9.0) & (1.0 / k < 5.0), 1.0, 0.0)  # type: ignore[return-value]
+
+
+class RootByK(Product):
+    """A fractional power of minus infinity, ``log(0.0)``, has no value, like one of any negative
+    number. C's pow gives plus infinity, or 0 for a negative power."""
+
+    model_point = SIMPLE_SCHEMA
+
+    def low(self, k: int) -> Factor:
+        return log(where(self.mp.k == k, 0.0, 2.0))
+
+    @var
+    def halved(self, t: Int) -> Factor:
+        return minimum(self.low(0) ** 0.5, 5.0)
+
+    @var
+    def raised(self, t: Int) -> Factor:
+        return where(self.low(1) ** 0.7 > 3.0, 1.0, 0.0)  # type: ignore[return-value]
+
+    @var
+    def inverse(self, t: Int) -> Factor:
+        return self.low(2) ** where(self.mp.k == 2, -0.5, 1.0)
+
+
+class SteppedLow(Product):
+    """The same of two plain numbers in a recursion, at t = 1."""
+
+    model_point = SIMPLE_SCHEMA
+
+    @var(init=0.0)
+    def x(self, t: Int) -> Factor:
+        return self.x(t - 1) + minimum(log(1.0 * (t - 1)) ** 0.5, 5.0)  # type: ignore[operator]
+
+
+class SteppedNan(Product):
+    """Two plain numbers in a recursion, where Python's power is a complex number."""
+
+    model_point = SIMPLE_SCHEMA
+
+    @var(init=0.0)
+    def x(self, t: Int) -> Factor:
+        root = (1.0 * (t - 3)) ** 0.5  # type: ignore[operator]
+        return self.x(t - 1) + where(root < 9.0, 1.0, 0.0)
+
+
+class SteppedRoot(Product):
+    """The same power stored: the NumPy backend kept the real part of the complex number."""
+
+    model_point = SIMPLE_SCHEMA
+
+    @var(init=0.0)
+    def x(self, t: Int) -> Factor:
+        return self.x(t - 1) * 0.0 + minimum((1.0 * (t - 3)) ** 0.5, 1.5)  # type: ignore[operator]
+
+
+NANS: list[tuple[type[Product], tuple[int, ...], str, str]] = [
+    (
+        NanByK,
+        (0, 9),
+        "logged",
+        "logged compares a NaN in (log(where((mp.k == 0), -1.0, 1.0)) < 0.5); policies S00",
+    ),
+    (
+        NanByK,
+        (9, 1),
+        "rooted",
+        "rooted compares a NaN in ((where((mp.k == 1), -1.0, 1.0) ** 0.5) >= 0.0); policies S01",
+    ),
+    (
+        NanByK,
+        (2, 9),
+        "cancelled",
+        "cancelled compares a NaN in ((exp((-1000.0 * where((mp.k == 2), -1.0, 1.0))) - "
+        "exp((-1000.0 * where((mp.k == 2), -1.0, 1.0)))) == 0.0); policies S00",
+    ),
+    (
+        NanByK,
+        (9, 3),
+        "unequal",
+        "unequal compares a NaN in ((1.0 * mp.k) != sqrt(where((mp.k == 3), -1.0, 1.0))); "
+        "policies S01",
+    ),
+    (
+        BothByK,
+        (0, 2),
+        "x",
+        "x divides by zero in (1.0 / mp.k) or compares a NaN in "
+        "(log((1.0 * (mp.k - 1))) < 9.0); policies S00",
+    ),
+    (
+        RootByK,
+        (0, 9),
+        "halved",
+        "halved is not finite (NaN or infinity) at some month; policies S00",
+    ),
+    (
+        RootByK,
+        (9, 1),
+        "raised",
+        "raised compares a NaN in ((log(where((mp.k == 1), 0.0, 2.0)) ** 0.7) > 3.0); policies S01",
+    ),
+    (
+        RootByK,
+        (2, 9),
+        "inverse",
+        "inverse is not finite (NaN or infinity) at some month; policies S00",
+    ),
+    (
+        SteppedLow,
+        (1, 1),
+        "x",
+        "x is not finite (NaN or infinity) at some month; policies S00, S01",
+    ),
+    (SteppedNan, (1, 1), "x", "x compares a NaN in (((1.0 * (t - 3)) ** 0.5) < 9.0)"),
+    (
+        SteppedRoot,
+        (1, 1),
+        "x",
+        "x is not finite (NaN or infinity) at some month; policies S00, S01",
+    ),
+]
+"""As :data:`ZERO_DIVISORS`, for a NaN that no division gives."""

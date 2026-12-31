@@ -10,9 +10,9 @@ aggregation stage the policies of a batch are groups, and each group series the 
 arrives as one more input array, ``Y_<name>``, shaped like a variable of its dimensions.
 
 Run-time checks live here too: probabilities in [0, 1], lookup keys inside their table, no value
-from a division by zero (``/``, ``//`` or ``%``), results finite. Each failure is a
-:class:`~halley.errors.RunError` that names the variable and its source line, never a line of
-generated code.
+from a division by zero (``/``, ``//``, ``%`` or zero to a negative power) or from a comparison
+with a NaN (:func:`fault`), results finite. Each failure is a :class:`~halley.errors.RunError`
+that names the variable and its source line, never a line of generated code.
 """
 
 from __future__ import annotations
@@ -58,7 +58,15 @@ _CALLS = {
     "minimum": "np.minimum",
     "maximum": "np.maximum",
     "abs": "np.abs",
+    "isnan": "np.isnan",  # no formula function: the test of a comparison (fault)
 }
+
+_POWER_CALLS = frozenset({"to_monthly", "to_monthly_prob", "ann_fwd", "ann_spot"})
+"""The formula functions whose emitted form raises a value built from the first argument."""
+
+_NOT_FINITE = _POWER_CALLS | {"exp", "log", "expm1", "log1p", "sqrt", "cc_discount"}
+"""The formula functions that can give an infinity or a NaN for finite arguments, a division by
+zero apart."""
 
 
 class LaneError(Exception):
@@ -214,10 +222,19 @@ def _check_finite(values: NDArray[Any], start: int, variable: str, loc: str) -> 
         )
 
 
-def _check_zero(zero: Any, divisions: str, variable: str, loc: str) -> None:
-    bad = np.asarray(zero)
+def _check_fault(at_fault: Any, what: str, variable: str, loc: str) -> None:
+    bad = np.asarray(at_fault)
     if bad.any():
-        raise LaneError(f"{variable} divides by zero in {divisions}", variable, loc, _lanes(bad))
+        raise LaneError(f"{variable} {what}", variable, loc, _lanes(bad))
+
+
+def _power(a: Any, b: Any) -> Any:
+    """``a ** b`` where :func:`raises_infinity`: a NaN for minus infinity to a fraction."""
+    out = a**b
+    low = np.equal(a, -np.inf)
+    if low.any():
+        out = np.where(low & (np.mod(b, 1) != 0), np.nan, out)[()]
+    return out
 
 
 _HELPERS: dict[str, object] = {
@@ -229,7 +246,8 @@ _HELPERS: dict[str, object] = {
     "_sum_t": _sum_t,
     "_check_prob": _check_prob,
     "_check_finite": _check_finite,
-    "_check_zero": _check_zero,
+    "_check_fault": _check_fault,
+    "_power": _power,
     "_ZERO": np.int64(0),
 }
 
@@ -307,12 +325,23 @@ def value_kind(node: ir.Node, step: bool) -> str:
 
 def float_power(node: ir.Binary) -> bool:
     """Whether ``node`` raises an integer literal, or a value built from integer literals alone
-    (``where(c, 2, 3)``), to an Int power. The checker makes the result a Factor, and the
+    (``where(c, 2, 3)``). The checker makes the result a Factor or a plain number, and the
     generated code raises the base as a float: NumPy raises an int64 to an int64 power in
     int64, which wraps past 2**63 without a word and refuses a negative exponent, and inside a
     recursive component Python's ints would give an exact integer instead. The ``explain``
     interpreter raises the same float."""
-    return node.op == "pow" and node.a.unit == units.INTEGER and node.b.unit == units.INT
+    return node.op == "pow" and node.a.unit == units.INTEGER
+
+
+def raises_infinity(node: ir.Binary) -> bool:
+    """Whether the base of the power ``node`` could be minus infinity, as ``log(0.0)`` is, and its
+    exponent a fraction. Such a power of a negative number has no value, and NumPy's square root
+    gives a NaN for minus infinity too. C's pow, which is every other power's, gives plus
+    infinity, so both backends raise it through ``_power``, which gives the NaN."""
+    whole = node.b.unit in (units.INT, units.INTEGER) or (
+        isinstance(node.b, ir.Const) and float(node.b.value).is_integer()
+    )
+    return not whole and _may_be_nan(node.a)
 
 
 def negative_literal(node: ir.Node) -> bool:
@@ -338,30 +367,37 @@ def divisor(node: ir.Node) -> ir.Node | None:
     return None if isinstance(by, ir.Const) and by.value != 0 else by
 
 
-def zero_division(node: ir.Node) -> ir.Node | None:
-    """A condition that holds where the value of ``node`` comes from a division by zero, or
-    ``None`` if it cannot. Both backends give 0 for a ``//`` or ``%`` by zero, which nothing
-    after it can tell from a right 0, and an infinity or NaN for a ``/``, which a comparison,
-    ``minimum()`` or ``exp()`` can turn into an ordinary number, so the generated code tests this
-    condition before it stores the value. A division in the branch that ``where()`` discards does
-    not count, nor one in an operand of ``&`` or ``|`` whose other operand settles the result: for
-    a ``k`` of 0, ``where(k > 0, t % k, 0)`` is 0 and ``(k > 0) & (t % k == 0)`` is false."""
-    if all(divisor(n) is None for n in ir.walk(node)):
+def fault(node: ir.Node) -> ir.Node | None:
+    """A condition that holds where the value of ``node`` comes from an operation that has none,
+    or ``None`` if it cannot. What such an operation gives can pass for any other number, so the
+    generated code tests this condition before it stores the value.
+
+    A division by zero: both backends give 0 for a ``//`` or ``%`` by zero, which nothing after
+    it can tell from a right 0, and an infinity or NaN for a ``/`` and for zero to a negative
+    power, which a comparison, ``minimum()`` or ``exp()`` can turn into an ordinary number.
+
+    A comparison with a NaN, which is false whatever it asks (``!=`` is true): for an ``x`` below
+    0, ``log(x) < y`` and ``log(x) >= y`` both are. Everything else passes a NaN on, and the run
+    stops where a variable stores it. An infinity that no division gives, from ``log(0.0)`` or
+    from a result too large for a float, is let through: beside an ordinary number it is what it
+    stands for, so ``1 / (1 + exp(x))`` for a large ``x`` and ``minimum(-log(1 - q), cap)`` for a
+    ``q`` of 1 are right.
+
+    An operation in the branch that ``where()`` discards does not count, nor one in an operand of
+    ``&`` or ``|`` whose other operand settles the result: for a ``k`` of 0,
+    ``where(k > 0, t % k, 0)`` is 0 and ``(k > 0) & (t % k == 0)`` is false."""
+    if not any(_divides_by_zero(n) or _compares_nan(n) for n in ir.walk(node)):
         return None
     if isinstance(node, ir.Binary) and node.op in ("and", "or"):
         return _condition(ir.Binary(node.loc, "and", _may_be(node, True), _may_be(node, False)))
     if isinstance(node, ir.Where):
-        parts = [zero_division(node.cond)]
-        a, b = zero_division(node.a), zero_division(node.b)
+        parts = [fault(node.cond)]
+        a, b = fault(node.a), fault(node.b)
         if a is not None or b is not None:
             no = _condition(ir.Const(node.loc, False))
             parts.append(_condition(ir.Where(node.loc, node.cond, a or no, b or no)))
     else:
-        parts = [zero_division(n) for n in node.children()]
-        by = divisor(node)
-        if by is not None:
-            zero = _condition(ir.Const(node.loc, 0))
-            parts.append(_condition(ir.Binary(node.loc, "eq", by, zero)))
+        parts = [*map(fault, node.children()), *_divides_by_zero(node), *_compares_nan(node)]
     first, *rest = [p for p in parts if p is not None]
     for part in rest:
         first = _condition(ir.Binary(node.loc, "or", first, part))
@@ -369,16 +405,69 @@ def zero_division(node: ir.Node) -> ir.Node | None:
 
 
 def _may_be(node: ir.Node, value: bool) -> ir.Node:
-    """Where the condition ``node`` could be ``value`` if a division by zero in it could give any
-    number: it is settled where it could not be both."""
+    """Where the condition ``node`` could be ``value`` if an operation at fault in it could give
+    any number: it is settled where it could not be both."""
     if isinstance(node, ir.Unary):
         return _may_be(node.a, not value)
     if isinstance(node, ir.Binary) and node.op in ("and", "or"):
         op = node.op if value else "or" if node.op == "and" else "and"
         return _condition(ir.Binary(node.loc, op, _may_be(node.a, value), _may_be(node.b, value)))
     is_value = node if value else _condition(ir.Unary(node.loc, "not", node))
-    zero = zero_division(node)
-    return is_value if zero is None else _condition(ir.Binary(node.loc, "or", zero, is_value))
+    at_fault = fault(node)
+    return (
+        is_value if at_fault is None else _condition(ir.Binary(node.loc, "or", at_fault, is_value))
+    )
+
+
+def _divides_by_zero(node: ir.Node) -> list[ir.Node]:
+    """Where ``node`` itself divides by zero: a divisor of 0, and 0 raised to a negative power
+    (``ann_spot(p, m)`` is ``p ** (-12 / m) - 1``). Nothing where the literals rule it out, or a
+    month as the exponent."""
+    by = divisor(node)
+    out = [] if by is None else [_against_zero(by, "eq")]
+    if isinstance(node, ir.Binary) and node.op == "pow":
+        base, exponent, negative = node.a, node.b, "lt"
+    elif isinstance(node, ir.Call) and node.fn == "ann_spot":
+        base, exponent, negative = node.args[0], node.args[1], "gt"
+    else:
+        return out
+    if isinstance(base, ir.Const) and base.value != 0:
+        return out
+    if isinstance(exponent, ir.Const):
+        n = float(exponent.value)
+        return [*out, _against_zero(base, "eq")] if (n < 0 if negative == "lt" else n > 0) else out
+    if isinstance(exponent, ir.TimeIndex) and negative == "lt":
+        return out
+    both = ir.Binary(node.loc, "and", _against_zero(base, "eq"), _against_zero(exponent, negative))
+    return [*out, _condition(both)]
+
+
+def _compares_nan(node: ir.Node) -> list[ir.Node]:
+    """Where a side of the comparison ``node`` is a NaN. Nothing for ``x != x`` and the like,
+    which ask whether ``x`` is one."""
+    if not (isinstance(node, ir.Binary) and node.op in ("lt", "le", "gt", "ge", "eq", "ne")):
+        return []
+    sides = [x for x in (node.a, node.b) if _may_be_nan(x)]
+    if sides and ir.render(node.a) == ir.render(node.b):
+        return []
+    return [_condition(ir.Call(node.loc, "isnan", (x,))) for x in sides]
+
+
+def _may_be_nan(node: ir.Node) -> bool:
+    """Whether ``node`` calls a function or raises a power that can leave the finite numbers. The
+    inputs and the stored variables are finite, and ``+ - * /`` of them alone would have to pass
+    1e308 to give a NaN."""
+    if isinstance(node, ir.Where):
+        return _may_be_nan(node.a) or _may_be_nan(node.b)
+    if isinstance(node, ir.Binary) and node.op == "pow":
+        return True
+    if isinstance(node, ir.Call) and node.fn in _NOT_FINITE:
+        return True
+    return any(_may_be_nan(n) for n in node.children())
+
+
+def _against_zero(node: ir.Node, op: str) -> ir.Node:
+    return _condition(ir.Binary(node.loc, op, node, _condition(ir.Const(node.loc, 0))))
 
 
 def _condition(node: ir.Node) -> ir.Node:
@@ -387,10 +476,11 @@ def _condition(node: ir.Node) -> ir.Node:
     return node
 
 
-def division_text(node: ir.Node) -> str:
-    """The divisions of ``node`` that :func:`zero_division` tests, for its message."""
-    divisions = (n for n in ir.walk(node) if divisor(n) is not None)
-    return " or ".join(dict.fromkeys(ir.render(n) for n in divisions))
+def fault_text(node: ir.Node) -> str:
+    """The operations of ``node`` that :func:`fault` tests, for its message."""
+    kinds = (("divides by zero in", _divides_by_zero), ("compares a NaN in", _compares_nan))
+    found = [(words, [ir.render(n) for n in ir.walk(node) if at(n)]) for words, at in kinds]
+    return " or ".join(f"{words} {' or '.join(dict.fromkeys(ops))}" for words, ops in found if ops)
 
 
 # ---------------------------------------------------------------------------- generation
@@ -517,6 +607,8 @@ class _Generator:
         if isinstance(node, ir.Binary):
             a = self.pow_base(node, ctx) if node.op == "pow" else self.expr(node.a, ctx)
             b = self.expr(node.b, ctx) if divisor(node) is None else self.div_by(node.b, ctx)
+            if node.op == "pow" and raises_infinity(node):
+                return f"_power({a}, {b})"
             return f"({a} {_BINOPS[node.op]} {b})"
         if isinstance(node, ir.Where):
             return (
@@ -526,13 +618,16 @@ class _Generator:
         if isinstance(node, ir.Call):
             by = divisor(node)
             args = [self.div_by(a, ctx) if a is by else self.expr(a, ctx) for a in node.args]
+            step = ctx.mode == "step"
+            if node.fn in _POWER_CALLS and all(value_kind(a, step) == SCALAR for a in node.args):
+                args[0] = f"np.float64({args[0]})"  # as pow_base raises one
             return self.call(node.fn, args)
         raise BuildError(f"unknown node {type(node).__name__}", node.loc)
 
     def div_by(self, node: ir.Node, ctx: _Ctx) -> str:
         """The divisor ``node``. Python refuses to divide by a plain number that is 0, so NumPy's
         0 stands in for one, and the division gives what it gives in an array: 0, or an infinity
-        or NaN. ``_check_zero`` has let it through only where the result is discarded."""
+        or NaN. ``_check_fault`` has let it through only where the result is discarded."""
         by = self.expr(node, ctx)
         return f"({by} or _ZERO)" if value_kind(node, ctx.mode == "step") == SCALAR else by
 
@@ -540,15 +635,21 @@ class _Generator:
         """The base of ``a ** b``: a float where :func:`float_power` says so, converted without
         changing what the code holds (:func:`value_kind`: a scalar stays a scalar, a 0-d array
         a 0-d array), so the power takes the path it took before; a negative literal in
-        parentheses (:func:`negative_literal`)."""
-        base = node.a
-        if isinstance(base, ir.Const) and float_power(node):
-            a = repr(float(base.value))
-        else:
-            a = self.expr(base, ctx)
-            if float_power(node):
-                scalar = value_kind(base, ctx.mode == "step") == SCALAR
-                a = f"float({a})" if scalar else f"np.asarray({a}, dtype=np.float64)"
+        parentheses (:func:`negative_literal`).
+
+        Between two scalars the base is a NumPy float. Python's own power of plain numbers is
+        the same C function, but it raises an exception for zero to a negative power and for a
+        result too large for a float, also where ``where()`` discards the result, and gives a
+        complex number for a negative base to a fractional power. NumPy gives an infinity or a
+        NaN for them, as it does in an array."""
+        base, step = node.a, ctx.mode == "step"
+        literal = isinstance(base, ir.Const)
+        a = repr(float(base.value)) if literal and float_power(node) else self.expr(base, ctx)
+        scalar = value_kind(base, step) == SCALAR
+        if scalar and value_kind(node.b, step) == SCALAR:
+            return f"np.float64({a})"
+        if float_power(node) and not literal:
+            return f"float({a})" if scalar else f"np.asarray({a}, dtype=np.float64)"
         return f"({a})" if negative_literal(base) else a
 
     @staticmethod
@@ -641,11 +742,11 @@ class _Generator:
         self.lines.append("    " * indent + line)
 
     def assign(self, target: str, node: ir.Node, ctx: _Ctx, indent: int) -> None:
-        """``target = <node>``, after the check that no division by zero reaches the value."""
-        zero = zero_division(node)
-        if zero is not None:
+        """``target = <node>``, after the check that nothing at fault reaches the value."""
+        at_fault = fault(node)
+        if at_fault is not None:
             self.emit(
-                f"_check_zero({self.expr(zero, ctx)}, {division_text(node)!r}, "
+                f"_check_fault({self.expr(at_fault, ctx)}, {fault_text(node)!r}, "
                 f"{self.current!r}, {_loc_str(node.loc)!r})",
                 indent,
             )
