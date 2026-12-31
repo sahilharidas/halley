@@ -4,7 +4,7 @@ Changes that a user of Halley's runs, run directories or authoring API can see. 
 decisions and their reasons live in the design documents; this file records what changed and
 when.
 
-## Unreleased
+## 0.2.2 (unreleased)
 
 Halley 0.2.1 still ran three kinds of model without an error or a warning and gave a wrong
 number, or skipped a check, on both backends (its known limitations, below). So did 0.2.0, and
