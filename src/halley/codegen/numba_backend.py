@@ -64,7 +64,7 @@ from halley.codegen.numpy_backend import (
     fault,
     fault_text,
     negative_literal,
-    raises_infinity,
+    power_text,
     run_batch,
     value_kind,
 )
@@ -715,15 +715,15 @@ class _Generator:
         b = self.expr(b_node, ctx)
         if self.kind(b_node) != "float":
             b = f"float({b})"
-        return f"_power({a}, {b})" if raises_infinity(node) else f"({a} ** {b})"
+        return power_text(node, a, b)
 
     def call(self, node: ir.Call, args: list[str]) -> str:
         """The NumPy backend's emitted form of each formula function, for one lane."""
         fn = node.fn
         if fn == "to_monthly":
-            return f"(((1 + {args[0]}) ** (1/12)) - 1)"
+            return f"({power_text(node, f'(1 + {args[0]})', '(1/12)')} - 1)"
         if fn == "to_monthly_prob":
-            return f"(1 - ((1 - {args[0]}) ** (1/12)))"
+            return f"(1 - {power_text(node, f'(1 - {args[0]})', '(1/12)')})"
         if fn == "to_monthly_cf":
             return f"_to_monthly_cf({_typed(node.args[0], args[0])})"
         if fn == "annual_step":
@@ -735,7 +735,7 @@ class _Generator:
         if fn == "ann_fwd":
             return f"((({args[0]} / {args[1]}) ** 12.0) - 1)"
         if fn == "ann_spot":
-            return f"(({args[0]} ** (-12 / {args[1]})) - 1)"
+            return f"({power_text(node, args[0], f'(-12 / {args[1]})')} - 1)"
         if fn == "as_cu":
             return args[0]
         if fn in _CALLS:

@@ -50,6 +50,7 @@ from halley import (
     run,
     sum_t,
     to_monthly,
+    to_monthly_prob,
     var,
     where,
 )
@@ -1769,6 +1770,37 @@ class RootByK(Product):
         return self.low(2) ** where(self.mp.k == 2, -0.5, 1.0)
 
 
+class RatesByK(Product):
+    """The same in the functions that raise to a fractional power: C's pow gives a spot rate of -1,
+    and a monthly rate and probability of plus and minus infinity."""
+
+    model_point = SIMPLE_SCHEMA
+
+    def low(self, k: int) -> Factor:
+        return log(where(self.mp.k == k, 0.0, 2.0))
+
+    @var
+    def r(self, t: Int) -> Rate[Annual]:
+        return 0.1  # type: ignore[return-value]
+
+    @var
+    def q(self, t: Int) -> Prob[Annual]:
+        return 0.1  # type: ignore[return-value]
+
+    @var
+    def spot(self, t: Int) -> Rate[Annual]:
+        return ann_spot(self.low(0), 24)
+
+    @var
+    def monthly(self, t: Int) -> Rate[Monthly]:
+        return minimum(to_monthly(self.r(t) * self.low(1)), 5.0)
+
+    @var
+    def below(self, t: Int) -> Factor:
+        q = to_monthly_prob(self.q(t) * -self.low(2))
+        return where(q < 0.0, 1.0, 0.0)  # type: ignore[return-value]
+
+
 class SteppedLow(Product):
     """The same of two plain numbers in a recursion, at t = 1."""
 
@@ -1777,6 +1809,16 @@ class SteppedLow(Product):
     @var(init=0.0)
     def x(self, t: Int) -> Factor:
         return self.x(t - 1) + minimum(log(1.0 * (t - 1)) ** 0.5, 5.0)  # type: ignore[operator]
+
+
+class SteppedSpot(Product):
+    """And in ``ann_spot``."""
+
+    model_point = SIMPLE_SCHEMA
+
+    @var(init=0.0)
+    def x(self, t: Int) -> Rate[Annual]:
+        return where(t > 1, self.x(t - 1), ann_spot(log(1.0 * (t - 1)), 24))  # type: ignore[operator]
 
 
 class SteppedNan(Product):
@@ -1852,12 +1894,21 @@ NANS: list[tuple[type[Product], tuple[int, ...], str, str]] = [
         "inverse",
         "inverse is not finite (NaN or infinity) at some month; policies S00",
     ),
+    *[
+        (RatesByK, ks, name, f"{name} is not finite (NaN or infinity) at some month; policies S00")
+        for ks, name in (((0, 9), "spot"), ((1, 9), "monthly"))
+    ],
     (
-        SteppedLow,
-        (1, 1),
-        "x",
-        "x is not finite (NaN or infinity) at some month; policies S00, S01",
+        RatesByK,
+        (2, 9),
+        "below",
+        "below compares a NaN in (to_monthly_prob((q(t) * (-log(where((mp.k == 2), 0.0, 2.0)))))"
+        " < 0.0); policies S00",
     ),
+    *[
+        (model, (1, 1), "x", "x is not finite (NaN or infinity) at some month; policies S00, S01")
+        for model in (SteppedLow, SteppedSpot)
+    ],
     (SteppedNan, (1, 1), "x", "x compares a NaN in (((1.0 * (t - 3)) ** 0.5) < 9.0)"),
     (
         SteppedRoot,

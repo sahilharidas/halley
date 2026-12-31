@@ -53,7 +53,9 @@ shipped product uses one: their values, IR hashes and run ids do not move.
 - A fractional power of minus infinity, which `log(0.0)` is, was plus infinity, so for a `k` of 0
   `minimum(log(1.0 * self.mp.k) ** 0.7, 5.0)` was 5. It is a NaN now, like that of any negative
   number, and stops the run where a variable stores it or a comparison reads it. A square root,
-  `** 0.5`, was a NaN on the NumPy backend already, mostly, but not on the Numba backend.
+  `** 0.5`, was a NaN on the NumPy backend already, mostly, but not on the Numba backend. The same
+  goes for `ann_spot()`, `to_monthly()` and `to_monthly_prob()`, which raise to such a power:
+  `ann_spot(log(1.0 * self.mp.k), 24)` was -1.
 - Of two tables, or two scenario inputs, declared under one name, the last was used, and the
   bounds and rules of the other were never checked. With a table `rate` whose column is declared
   `le=1.0` and a second `rate` without a bound, a rate of 5 was read without a word. This is a

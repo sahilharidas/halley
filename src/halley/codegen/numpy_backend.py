@@ -229,7 +229,7 @@ def _check_fault(at_fault: Any, what: str, variable: str, loc: str) -> None:
 
 
 def _power(a: Any, b: Any) -> Any:
-    """``a ** b`` where :func:`raises_infinity`: a NaN for minus infinity to a fraction."""
+    """``a ** b`` where :func:`power_text` says so: a NaN for minus infinity to a fraction."""
     out = a**b
     low = np.equal(a, -np.inf)
     if low.any():
@@ -333,15 +333,21 @@ def float_power(node: ir.Binary) -> bool:
     return node.op == "pow" and node.a.unit == units.INTEGER
 
 
-def raises_infinity(node: ir.Binary) -> bool:
-    """Whether the base of the power ``node`` could be minus infinity, as ``log(0.0)`` is, and its
-    exponent a fraction. Such a power of a negative number has no value, and NumPy's square root
-    gives a NaN for minus infinity too. C's pow, which is every other power's, gives plus
-    infinity, so both backends raise it through ``_power``, which gives the NaN."""
-    whole = node.b.unit in (units.INT, units.INTEGER) or (
-        isinstance(node.b, ir.Const) and float(node.b.value).is_integer()
+def power_text(node: ir.Binary | ir.Call, a: str, b: str) -> str:
+    """The power ``a ** b`` in the emitted form of ``node``, for both backends: of a power, or of
+    a formula function that raises to a fraction (``to_monthly``, ``to_monthly_prob``,
+    ``ann_spot``).
+
+    The base could be minus infinity, as ``log(0.0)`` is, and the exponent a fraction. Such a
+    power of a negative number has no value, and NumPy's square root gives a NaN for minus
+    infinity too. C's pow, which is every other power's, gives plus infinity, or 0 for a negative
+    exponent, so a power that could be one goes through ``_power``, which gives the NaN."""
+    base = node.args[0] if isinstance(node, ir.Call) else node.a
+    whole = isinstance(node, ir.Binary) and (
+        node.b.unit in (units.INT, units.INTEGER)
+        or (isinstance(node.b, ir.Const) and float(node.b.value).is_integer())
     )
-    return not whole and _may_be_nan(node.a)
+    return f"({a} ** {b})" if whole or not _may_be_nan(base) else f"_power({a}, {b})"
 
 
 def negative_literal(node: ir.Node) -> bool:
@@ -607,8 +613,8 @@ class _Generator:
         if isinstance(node, ir.Binary):
             a = self.pow_base(node, ctx) if node.op == "pow" else self.expr(node.a, ctx)
             b = self.expr(node.b, ctx) if divisor(node) is None else self.div_by(node.b, ctx)
-            if node.op == "pow" and raises_infinity(node):
-                return f"_power({a}, {b})"
+            if node.op == "pow":
+                return power_text(node, a, b)
             return f"({a} {_BINOPS[node.op]} {b})"
         if isinstance(node, ir.Where):
             return (
@@ -621,7 +627,7 @@ class _Generator:
             step = ctx.mode == "step"
             if node.fn in _POWER_CALLS and all(value_kind(a, step) == SCALAR for a in node.args):
                 args[0] = f"np.float64({args[0]})"  # as pow_base raises one
-            return self.call(node.fn, args)
+            return self.call(node, args)
         raise BuildError(f"unknown node {type(node).__name__}", node.loc)
 
     def div_by(self, node: ir.Node, ctx: _Ctx) -> str:
@@ -653,13 +659,14 @@ class _Generator:
         return f"({a})" if negative_literal(base) else a
 
     @staticmethod
-    def call(fn: str, args: list[str]) -> str:
+    def call(node: ir.Call, args: list[str]) -> str:
         """The fixed emitted form of each formula function (annuity spec, "Compounding and unit
         conversions"); the ``explain`` interpreter evaluates the same expressions."""
+        fn = node.fn
         if fn == "to_monthly":
-            return f"(((1 + {args[0]}) ** (1/12)) - 1)"
+            return f"({power_text(node, f'(1 + {args[0]})', '(1/12)')} - 1)"
         if fn == "to_monthly_prob":
-            return f"(1 - ((1 - {args[0]}) ** (1/12)))"
+            return f"(1 - {power_text(node, f'(1 - {args[0]})', '(1/12)')})"
         if fn == "to_monthly_cf":
             q = args[0]
             return (
@@ -674,7 +681,7 @@ class _Generator:
         if fn == "ann_fwd":
             return f"((({args[0]} / {args[1]}) ** 12) - 1)"
         if fn == "ann_spot":
-            return f"(({args[0]} ** (-12 / {args[1]})) - 1)"
+            return f"({power_text(node, args[0], f'(-12 / {args[1]})')} - 1)"
         if fn == "as_cu":
             return args[0]
         return f"{_CALLS[fn]}({', '.join(args)})"
