@@ -4,7 +4,7 @@ Changes that a user of Halley's runs, run directories or authoring API can see. 
 decisions and their reasons live in the design documents; this file records what changed and
 when.
 
-## 0.2.2 (unreleased)
+## 0.2.2 (2026-12-31)
 
 Halley 0.2.1 still ran eight kinds of model without an error or a warning and gave a wrong
 number, or skipped a check (its known limitations, below, list three of them). One is on the NumPy
@@ -99,7 +99,7 @@ shipped product uses one: their values, IR hashes and run ids do not move.
 - On Windows, processes that built one new model on the Numba backend at the same moment could
   fail, with a BuildError that the backend "cannot write its module" or with a bare
   PermissionError. A process that comes second now uses the file the first one wrote. Each such
-  failure left a file `.<name>.tmp` in the cache directory (`halley-numba-<user>` in the temporary
+  BuildError left a file `.<name>.tmp` in the cache directory (`halley-numba-<user>` in the temporary
   directory, unless `HALLEY_NUMBA_CACHE` names another); those files can be deleted.
 
 ### Run times
