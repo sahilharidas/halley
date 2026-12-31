@@ -103,7 +103,23 @@ class VarDef:
     def __get__(self, obj: object, objtype: type | None = None) -> Any:
         if obj is None:
             return self
+        if getattr(type(obj), self.name, None) is not self:
+            raise BuildError(self._overridden_in(type(obj)), current_loc())
         return BoundVar(self)
+
+    def _overridden_in(self, model: type) -> str:
+        """The error for a read of this declaration by a model that has another of its name,
+        ``super().x`` in a class that overrides ``x``. A formula reads a variable by its name, so
+        it would read the model's own."""
+        name = self.name
+        parent = next((k.__name__ for k in model.__mro__ if vars(k).get(name) is self), "a parent")
+        # a copy would have the variable's role too
+        how = f" ({name}_base = {parent}.{name} in the class body)" if self.role is None else ""
+        return (
+            f"super().{name} is the {name} of {parent}, and a formula of {model.__qualname__} can "
+            f"read only its own {name}; keep the formula of {parent} in a variable of another "
+            f"name{how} and read that"
+        )
 
 
 class BoundVar:

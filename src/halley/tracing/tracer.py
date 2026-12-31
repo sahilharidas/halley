@@ -57,6 +57,7 @@ def trace(model: type[Product], statics: dict[str, object] | None = None) -> ir.
     fields = schema.decls()
     _require_tuple_of(model, "assumption_tables", Table)
     _require_tuple_of(model, "scenario_inputs", ScenarioInput)
+    _check_input_names(model)
     tables = {t.name: t.decl() for t in model.assumption_tables}
     _check_column_names(model, tables)
     scenarios = {s.name: s.decl() for s in model.scenario_inputs}
@@ -267,6 +268,24 @@ def _name_vars(model: type[Product]) -> None:
                         value.loc,
                     )
                 setattr(klass, name, value.named(name))
+
+
+def _check_input_names(model: type[Product]) -> None:
+    """A table or a scenario input is found by its name, so of two declarations that share one
+    only the last would be used, and the bounds and rules of the other never checked. The same
+    declaration listed twice is one."""
+    for what, declared in (
+        ("tables", model.assumption_tables),
+        ("scenario inputs", model.scenario_inputs),
+    ):
+        seen: dict[str, Table | ScenarioInput] = {}
+        for item in declared:
+            if seen.setdefault(item.name, item) != item:
+                raise BuildError(
+                    f"{model.__qualname__} declares two {what} named {item.name}; rename one of "
+                    "them, or leave out the one the other replaces",
+                    _class_loc(model),
+                )
 
 
 def _check_column_names(model: type[Product], tables: dict[str, ir.TableDecl]) -> None:

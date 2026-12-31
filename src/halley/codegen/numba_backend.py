@@ -22,10 +22,10 @@ before a table read it tests each key against its declared range, before an ``at
 statement that reads it, and on a failure it records the check in per-lane error arrays (its
 place in the order the NumPy backend evaluates checks, and the range of the values that failed
 there) and reads 0 instead. Before it stores a value it tests that the value does not come from
-a ``//`` or ``%`` by zero (``zero_division``). After the kernel the wrapper raises the NumPy
-backend's text for the first failing check in that order, naming the lanes the NumPy backend
-names (:func:`raise_first`), then runs the NumPy backend's own probability check on the
-component's outputs; the finiteness check runs at the end, as there.
+a division by zero (``zero_division``). After the kernel the wrapper raises the NumPy backend's
+text for the first failing check in that order, naming the lanes the NumPy backend names
+(:func:`raise_first`), then runs the NumPy backend's own probability check on the component's
+outputs; the finiteness check runs at the end, as there.
 
 The module text is ``CompiledModel.source``. It is written to a real file, :func:`cache_dir`
 ``/ <ir_hash>-<sha256 of the text, 16 digits>.py`` (:func:`module_stem`), and imported from
@@ -36,6 +36,7 @@ one IR hash and two texts: each text has its own file, and a process never runs 
 
 from __future__ import annotations
 
+import contextlib
 import getpass
 import hashlib
 import importlib
@@ -45,6 +46,7 @@ import platform
 import re
 import sys
 import tempfile
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1012,19 +1014,43 @@ _LOADED: dict[str, ModuleType] = {}
 """The modules compiled in this process, by the sha256 of their source."""
 
 
+def _holds(path: Path, data: bytes, tries: int = 1) -> bool:
+    """Whether the file holds ``data``. Windows does not open a file for the moment another process
+    takes to rename it into place, so a file that may not be read is tried ``tries`` times, a
+    hundredth of a second apart."""
+    for i in range(tries):
+        if i:
+            time.sleep(0.01)
+        try:
+            return path.read_bytes() == data
+        except PermissionError:
+            continue
+        except OSError:
+            break
+    return False
+
+
 def _write(path: Path, source: str) -> None:
     """Write the module where Numba's cache can find it, unless the file already holds this
-    text: rewriting it would change its timestamp and so invalidate the cached kernels."""
+    text: rewriting it would change its timestamp and so invalidate the cached kernels. Another
+    process that builds the same model may write the file first. Windows does not replace a file
+    that a process has open, nor open one that is being replaced, so the file is renamed into
+    place, which fails there once it exists, and the other process's file is used."""
     data = source.encode("utf-8")
-    try:
-        if path.read_bytes() == data:
-            return
-    except OSError:
-        pass
+    if _holds(path, data):
+        return
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.stem}-", suffix=".tmp")
-    with os.fdopen(fd, "wb") as f:
-        f.write(data)
-    os.replace(tmp, path)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        try:
+            os.rename(tmp, path)
+        except OSError:
+            if not _holds(path, data, tries=100):  # a damaged file, or none
+                os.replace(tmp, path)
+    finally:
+        with contextlib.suppress(OSError):  # renamed already, or another program has it open
+            os.unlink(tmp)
 
 
 def _private(directory: Path) -> None:

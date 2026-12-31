@@ -4,6 +4,88 @@ Changes that a user of Halley's runs, run directories or authoring API can see. 
 decisions and their reasons live in the design documents; this file records what changed and
 when.
 
+## Unreleased
+
+Halley 0.2.1 still ran three kinds of model without an error or a warning and gave a wrong
+number, or skipped a check, on both backends (its known limitations, below). So did 0.2.0, and
+0.1.0, which has the NumPy backend only. Each is now an error that points at the model's source.
+No shipped product uses one: their values, IR hashes and run ids do not move.
+
+### Models 0.2.1 computed wrongly, now errors
+
+- `super().cf(t)` read the model's own `cf`, not the parent class's. In a class that overrides a
+  `cf` of 100 a month with one of 90, a variable that returns `self.cf(t) - super().cf(t)` was 0
+  in every month, where -10 is right, and `super().fund(t - 1)` in a recursion was the model's own
+  `fund`. This is a BuildError at the read. Keep the parent's formula in a variable of another
+  name, with `cf_base = Base.cf` in the class body, and read `self.cf_base(t)`. In a class that
+  does not override `cf`, `super().cf(t)` still reads the one `cf` there is.
+- A `/` by zero gave an infinity, which a comparison, `minimum()`, `maximum()`, `exp()` or another
+  division turned into an ordinary number. For a policy whose `prem` is 200 and whose `k` is 0,
+  `minimum(self.mp.prem / self.mp.k, self.mp.prem)` was 200,
+  `where(self.mp.prem / self.mp.k > 50.0, 1.0, 0.0)` was 1 and
+  `self.mp.prem / (self.mp.prem / self.mp.k)` was 0. The run now stops with a RunError naming the
+  policies, the variable and the division, as it already did for `//` and `%`. A division whose
+  result is discarded still does not count, so guard the divisor:
+  `where(self.mp.k > 0, minimum(self.mp.prem / self.mp.k, self.mp.prem), self.mp.prem)`.
+- `fwd_rate()`, `ann_fwd()` and `ann_spot()` divide by their second argument, and the same check
+  covers them. `ann_spot(self.df(t), t)` in a variable that starts at t = 0 was 0 there, for a
+  `df` of 1; it now stops the run, and needs the guard its description asks for:
+  `where(t > 0, ann_spot(self.df(t), t), 0.0)`.
+- Of two tables, or two scenario inputs, declared under one name, the last was used, and the
+  bounds and rules of the other were never checked. With a table `rate` whose column is declared
+  `le=1.0` and a second `rate` without a bound, a rate of 5 was read without a word. This is a
+  BuildError at the class, naming the table or the scenario input. One declaration listed twice is
+  still one.
+
+### Also fixed
+
+- Both backends treat a `/` by zero between two plain Python numbers alike (literals,
+  `self.run.*`, and `t` inside a recursive component). `where(t > 3, 1.0 / (t - 3), 0.0)` inside a
+  recursion runs on the NumPy backend too, where it stopped with a ZeroDivisionError. Without the
+  guard, `minimum(1.0 / (t - 3), 1.0)` there gave numbers on the Numba backend; it is the
+  RunError above on both. A table key such as `12 // (t - 1)` in the branch that `where()`
+  discards is 0 at t = 1 on both backends, and stops the run if the table has no key 0, as in an
+  ordinary formula over the months; the NumPy backend read key 12 there.
+- A variable that stores the infinity or NaN of a `/` by zero stopped the run as "x is not finite".
+  The message now names the division: "x divides by zero in (mp.prem / mp.k)".
+- On Windows, processes that built one new model on the Numba backend at the same moment could
+  fail, with a BuildError that the backend "cannot write its module" or with a bare
+  PermissionError. A process that comes second now uses the file the first one wrote. Each such
+  failure left a file `.<name>.tmp` in the cache directory (`halley-numba-<user>` in the temporary
+  directory, unless `HALLEY_NUMBA_CACHE` names another); those files can be deleted.
+
+### Run times
+
+- The shipped projections run as fast as before. The generated code of the term products and the
+  three annuities takes between 0.98 and 1.01 times as long as in 0.2.1 on either backend, which is
+  as close as two runs of the same code come.
+- An aggregation stage takes about 6 ms longer on the NumPy backend, for one group over 655 months
+  (its generated code takes 13 to 14 ms, up from 8), and 0.02 ms longer on the Numba backend. The
+  whole run of such a stage takes 0.4 to 0.8 seconds.
+- A recursion that does little but divide pays most: one made for the purpose took 1.31 times as
+  long on the NumPy backend and 1.05 times on the Numba backend.
+- The generated code of a model that divides is new, so its first build on the Numba backend
+  compiles its kernels again.
+
+### Known limitations
+
+The list under 0.2.0 still holds, but for its item on the exceptions of the NumPy backend's
+Python arithmetic, of which the first item here is what remains.
+
+- A power of two plain Python numbers in the NumPy backend's code that Python refuses, zero to a
+  negative power or a result too large for a float, is a RunError reporting Python's exception
+  there, even in the discarded branch of a `where()`, as in
+  `where(t > 3, (1.0 * (t - 3)) ** -1, 0.0)` inside a recursion. The Numba backend runs that
+  formula.
+- An infinity or a NaN that comes from anything but a division still stops the run only where a
+  variable stores it. `minimum((1.0 * self.mp.k) ** -1, 1.0)` is 1 for a policy whose `k` is 0, and
+  `log(0.0)` is below every number, without a word. Guard such a formula with a `where()`.
+- A method that hides a parent's `@var` and is not a `@var` itself is not refused. In a subclass
+  that defines `cf` without the decorator, the output `cf` is still the parent's, while the
+  formulas that read `self.cf(t)` use the subclass's, without a word.
+- `recompute` and `explain` of a variable that reads a table at a key from a `//` or `%` by zero,
+  in the branch that `where()` discards, fail with a ValueError. The run itself is right.
+
 ## 0.2.1 (2026-12-31)
 
 Halley 0.2.0 ran six kinds of formula without an error or a warning and gave a wrong number, on

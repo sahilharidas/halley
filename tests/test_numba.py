@@ -112,6 +112,7 @@ from models import (
     Flows,
     Growth,
     Guarded,
+    HalfFees,
     Indexed,
     IntPowers,
     Inverted,
@@ -509,13 +510,14 @@ def test_the_engine_test_models(tmp_path: Path) -> None:
 
 def test_the_formulas_0_2_0_computed_wrongly(tmp_path: Path) -> None:
     """Enum fields compared by value, the two sums of a flow another variable reads, variables
-    attached in a loop, and divisions by zero that no value comes from: ``test_backend.py``
-    holds the NumPy backend's values to the right ones."""
+    attached in a loop, divisions by zero that no value comes from, and a parent's formulas under
+    other names: ``test_backend.py`` holds the NumPy backend's values to the right ones."""
     cases: dict[str, tuple[type[Product], Any]] = {
         "regions": (Regions, region_points()),
         "flows": (Flows, simple_model_points()),
         "attached": (Attached, simple_model_points()),
         "guarded": (Guarded, k_points(0, 2, 3)),
+        "half-fees": (HalfFees, simple_model_points()),
     }
     for case, (model, points) in cases.items():
 
@@ -749,7 +751,7 @@ class Calls(Product):
 
     @var
     def spot(self, t: Int) -> Rate[Annual]:
-        return ann_spot(self.ccd(t), t)  # -12 / 0 at t = 0: 1 ** -inf = 1
+        return ann_spot(self.ccd(t), t)  # from t = 1: a month quantity
 
     @var
     def cu(self, t: Int) -> CoverageUnits:
@@ -1048,6 +1050,19 @@ class BumpedStep(Product):
         return self.acc(t - 1) + self.tables.bump[t + 5]
 
 
+class BumpedDiscarded(Product):
+    """A ``//`` by zero of plain numbers at t = 1, in the branch ``where()`` discards: it is 0
+    there, as it is over the month column, and the key of -1 is checked."""
+
+    model_point = SIMPLE_SCHEMA
+    assumption_tables = (BUMP,)
+
+    @var(init=0.0)
+    def acc(self, t: Int) -> Factor:
+        key = 11 // (t - 1) - 1  # type: ignore[operator]
+        return self.acc(t - 1) + where(t > 1, self.tables.bump[key] * 1.0, 0.0)
+
+
 @pytest.mark.parametrize(
     ("model", "variable", "pattern"),
     [
@@ -1072,8 +1087,9 @@ class BumpedStep(Product):
         ),
         # a scalar key, at t = 6, names no policies
         (BumpedStep, "acc", r"value 11 to 11; no silent extrapolation$"),
+        (BumpedDiscarded, "acc", r"value -1 to -1; no silent extrapolation$"),
     ],
-    ids=["step", "whole", "shared", "scalar"],
+    ids=["step", "whole", "shared", "scalar", "discarded"],
 )
 def test_a_key_that_leaves_its_table(
     model: type[Product], variable: str, pattern: str, tmp_path: Path
@@ -1096,7 +1112,7 @@ def test_a_key_that_leaves_its_table(
 @pytest.mark.parametrize(
     ("model", "ks", "variable", "message"),
     ZERO_DIVISORS,
-    ids=[case[0].__name__ for case in ZERO_DIVISORS],
+    ids=[f"{case[0].__name__}.{case[2]}" for case in ZERO_DIVISORS],
 )
 def test_a_division_by_zero(
     model: type[Product], ks: tuple[int, ...], variable: str, message: str, tmp_path: Path
@@ -1120,7 +1136,7 @@ def test_a_non_finite_result(tmp_path: Path) -> None:
 
         @var
         def x(self, t: Int) -> Factor:
-            return 1.0 / (t - t)
+            return exp(1000.0 * self.mp.k)
 
     same_error(
         lambda backend: run(
@@ -1170,7 +1186,7 @@ class FiniteOrder(Product):
 
     @var
     def zz(self, t: Int) -> Factor:
-        return 1.0 / (t - t)
+        return exp(1000.0 * self.mp.k)
 
     @var
     def aa(self, t: Int) -> Factor:
@@ -1186,7 +1202,7 @@ class FiniteThenAt(Product):
 
     @var
     def bb(self, t: Int) -> Factor:
-        return 1.0 / (t - t)
+        return exp(1000.0 * self.mp.k)
 
     @var
     def cc(self, t: Int) -> Factor:
@@ -1707,6 +1723,50 @@ def test_a_cache_directory_that_cannot_be_written_is_a_build_error(
         r"set HALLEY_NUMBA_CACHE to a directory you can write to$",
     ):
         numba_backend.store_module("0" * 64, "X = 1\n")
+
+
+def test_a_module_another_process_writes_first_is_used(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Two processes that build one new model write one file. Windows does not replace a file that
+    a process has open, nor open one while another process renames it into place: the process that
+    comes second waits until it can read the file, and uses it."""
+    monkeypatch.setenv(numba_backend.CACHE_ENV, str(tmp_path))
+    source = "X = 1\n"
+    path = tmp_path / f"{numba_backend.module_stem('0' * 64, source)}.py"
+    mkstemp, read_bytes = tempfile.mkstemp, Path.read_bytes
+    other: list[Any] = []
+    refused = iter([PermissionError(13, "Permission denied")] * 2)
+
+    def mkstemp_late(*args: Any, **kwargs: Any) -> tuple[int, str]:
+        path.write_bytes(source.encode())  # by the other process, which then reads it
+        other.append(path.open("rb"))
+        return mkstemp(*args, **kwargs)
+
+    def read_bytes_late(self: Path) -> bytes:
+        if other:
+            for error in refused:
+                raise error
+        return read_bytes(self)
+
+    monkeypatch.setattr(tempfile, "mkstemp", mkstemp_late)
+    monkeypatch.setattr(Path, "read_bytes", read_bytes_late)
+    assert numba_backend.store_module("0" * 64, source) == path
+    other[0].close()
+    assert path.read_text(encoding="utf-8") == source
+    assert list(tmp_path.iterdir()) == [path]  # and no temporary file
+
+
+def test_a_module_file_that_holds_another_text_is_replaced(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The text's hash is in the file's name, so such a file is a damaged one."""
+    monkeypatch.setenv(numba_backend.CACHE_ENV, str(tmp_path))
+    path = numba_backend.store_module("0" * 64, "X = 1\n")
+    path.write_text("X =", encoding="utf-8")
+    assert numba_backend.store_module("0" * 64, "X = 1\n") == path
+    assert path.read_text(encoding="utf-8") == "X = 1\n"
+    assert list(tmp_path.iterdir()) == [path]
 
 
 def test_a_kernel_numba_cannot_compile_is_a_build_error(

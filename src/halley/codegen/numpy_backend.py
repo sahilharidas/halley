@@ -10,7 +10,7 @@ aggregation stage the policies of a batch are groups, and each group series the 
 arrives as one more input array, ``Y_<name>``, shaped like a variable of its dimensions.
 
 Run-time checks live here too: probabilities in [0, 1], lookup keys inside their table, no value
-from a ``//`` or ``%`` by zero, results finite. Each failure is a
+from a division by zero (``/``, ``//`` or ``%``), results finite. Each failure is a
 :class:`~halley.errors.RunError` that names the variable and its source line, never a line of
 generated code.
 """
@@ -19,7 +19,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, TypeGuard
+from typing import Any
 
 import numpy as np
 from numpy.typing import NDArray
@@ -230,6 +230,7 @@ _HELPERS: dict[str, object] = {
     "_check_prob": _check_prob,
     "_check_finite": _check_finite,
     "_check_zero": _check_zero,
+    "_ZERO": np.int64(0),
 }
 
 
@@ -253,7 +254,7 @@ def value_kind(node: ir.Node, step: bool) -> str:
     ``t`` is a Python int and a model point field is one row of the batch, or not, where ``t``
     is the month column ``_t[first:last]``.
 
-    Nothing in the generator reads this; it is the contract the ``explain`` interpreter mirrors
+    The generator reads it for a divisor (``div_by``), and the ``explain`` interpreter mirrors it
     for ``**``. NumPy's power takes a fast path for the exponents 0.5, 2 and -1 (sqrt, square,
     reciprocal) that differs from libm's pow in the last place. Measured on NumPy 2.5: a scalar
     exponent takes it when the base is an array, a 0-d one included, while a scalar base with a
@@ -325,23 +326,27 @@ def negative_literal(node: ir.Node) -> bool:
     )
 
 
-def may_divide_by_zero(node: ir.Node) -> TypeGuard[ir.Binary]:
-    """Whether ``node`` is a ``//`` or ``%`` by anything but a literal other than 0."""
-    return (
-        isinstance(node, ir.Binary)
-        and node.op in ("floordiv", "mod")
-        and not (isinstance(node.b, ir.Const) and node.b.value != 0)
-    )
+def divisor(node: ir.Node) -> ir.Node | None:
+    """What ``node`` divides by, or ``None`` if it does not divide, or divides by a literal other
+    than 0. ``fwd_rate``, ``ann_fwd`` and ``ann_spot`` divide by their second argument."""
+    if isinstance(node, ir.Binary) and node.op in ("truediv", "floordiv", "mod"):
+        by = node.b
+    elif isinstance(node, ir.Call) and node.fn in ("fwd_rate", "ann_fwd", "ann_spot"):
+        by = node.args[1]
+    else:
+        return None
+    return None if isinstance(by, ir.Const) and by.value != 0 else by
 
 
 def zero_division(node: ir.Node) -> ir.Node | None:
-    """A condition that holds where the value of ``node`` comes from a ``//`` or ``%`` by zero,
-    or ``None`` if it cannot. An integer has no NaN: both backends give 0 for such a division,
-    which nothing after it can tell from a right 0, so the generated code tests this condition
-    before it stores the value. A division in the branch that ``where()`` discards does not
-    count, nor one in an operand of ``&`` or ``|`` whose other operand settles the result: for a
-    ``k`` of 0, ``where(k > 0, t % k, 0)`` is 0 and ``(k > 0) & (t % k == 0)`` is false."""
-    if not any(may_divide_by_zero(n) for n in ir.walk(node)):
+    """A condition that holds where the value of ``node`` comes from a division by zero, or
+    ``None`` if it cannot. Both backends give 0 for a ``//`` or ``%`` by zero, which nothing
+    after it can tell from a right 0, and an infinity or NaN for a ``/``, which a comparison,
+    ``minimum()`` or ``exp()`` can turn into an ordinary number, so the generated code tests this
+    condition before it stores the value. A division in the branch that ``where()`` discards does
+    not count, nor one in an operand of ``&`` or ``|`` whose other operand settles the result: for
+    a ``k`` of 0, ``where(k > 0, t % k, 0)`` is 0 and ``(k > 0) & (t % k == 0)`` is false."""
+    if all(divisor(n) is None for n in ir.walk(node)):
         return None
     if isinstance(node, ir.Binary) and node.op in ("and", "or"):
         return _condition(ir.Binary(node.loc, "and", _may_be(node, True), _may_be(node, False)))
@@ -353,9 +358,10 @@ def zero_division(node: ir.Node) -> ir.Node | None:
             parts.append(_condition(ir.Where(node.loc, node.cond, a or no, b or no)))
     else:
         parts = [zero_division(n) for n in node.children()]
-        if may_divide_by_zero(node):
+        by = divisor(node)
+        if by is not None:
             zero = _condition(ir.Const(node.loc, 0))
-            parts.append(_condition(ir.Binary(node.loc, "eq", node.b, zero)))
+            parts.append(_condition(ir.Binary(node.loc, "eq", by, zero)))
     first, *rest = [p for p in parts if p is not None]
     for part in rest:
         first = _condition(ir.Binary(node.loc, "or", first, part))
@@ -383,7 +389,8 @@ def _condition(node: ir.Node) -> ir.Node:
 
 def division_text(node: ir.Node) -> str:
     """The divisions of ``node`` that :func:`zero_division` tests, for its message."""
-    return " or ".join(dict.fromkeys(ir.render(n) for n in ir.walk(node) if may_divide_by_zero(n)))
+    divisions = (n for n in ir.walk(node) if divisor(n) is not None)
+    return " or ".join(dict.fromkeys(ir.render(n) for n in divisions))
 
 
 # ---------------------------------------------------------------------------- generation
@@ -509,13 +516,7 @@ class _Generator:
             return f"np.logical_not({self.expr(node.a, ctx)})"
         if isinstance(node, ir.Binary):
             a = self.pow_base(node, ctx) if node.op == "pow" else self.expr(node.a, ctx)
-            b = self.expr(node.b, ctx)
-            if may_divide_by_zero(node):
-                step = ctx.mode == "step"
-                if value_kind(node.a, step) == value_kind(node.b, step) == SCALAR:
-                    # Python raises where NumPy gives 0; _check_zero has let through only a zero
-                    # divisor whose result is discarded
-                    b = f"({b} or 1)"
+            b = self.expr(node.b, ctx) if divisor(node) is None else self.div_by(node.b, ctx)
             return f"({a} {_BINOPS[node.op]} {b})"
         if isinstance(node, ir.Where):
             return (
@@ -523,9 +524,17 @@ class _Generator:
                 f"{self.expr(node.b, ctx)})"
             )
         if isinstance(node, ir.Call):
-            args = [self.expr(a, ctx) for a in node.args]
+            by = divisor(node)
+            args = [self.div_by(a, ctx) if a is by else self.expr(a, ctx) for a in node.args]
             return self.call(node.fn, args)
         raise BuildError(f"unknown node {type(node).__name__}", node.loc)
+
+    def div_by(self, node: ir.Node, ctx: _Ctx) -> str:
+        """The divisor ``node``. Python refuses to divide by a plain number that is 0, so NumPy's
+        0 stands in for one, and the division gives what it gives in an array: 0, or an infinity
+        or NaN. ``_check_zero`` has let it through only where the result is discarded."""
+        by = self.expr(node, ctx)
+        return f"({by} or _ZERO)" if value_kind(node, ctx.mode == "step") == SCALAR else by
 
     def pow_base(self, node: ir.Binary, ctx: _Ctx) -> str:
         """The base of ``a ** b``: a float where :func:`float_power` says so, converted without

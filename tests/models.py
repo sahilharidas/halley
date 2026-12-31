@@ -40,9 +40,12 @@ from halley import (
     Schema,
     Table,
     TableRule,
+    ann_fwd,
+    ann_spot,
     as_cu,
     at,
     build,
+    fwd_rate,
     pv_month,
     run,
     sum_t,
@@ -50,7 +53,7 @@ from halley import (
     var,
     where,
 )
-from halley.authoring import int_field
+from halley.authoring import exp, int_field, maximum, minimum
 from halley.authoring.contracts import PROFIT_BUCKETS, group_schema
 
 VAL = dt.date(2027, 1, 1)
@@ -1103,7 +1106,7 @@ class Roll(Recognise):
         return (self.group.tau0 - self.group.tau) + (self.group.i_acc + self.group.i_rec)
 
 
-# ------------------------------------------------- formulas Halley 0.2.0 computed wrongly
+# ----------------------------------------- formulas an earlier Halley computed wrongly
 
 REGIONS = ("NORTH", "EAST", "SOUTH")
 REGION_SCHEMA = Schema(
@@ -1216,6 +1219,38 @@ for _name, _share in SHARES.items():
     setattr(Attached, _name, premium_share(_share))
 
 
+class Fees(Product):
+    model_point = SIMPLE_SCHEMA
+
+    @var
+    def fee(self, t: Int) -> Money:
+        return self.mp.premium * self.mp.pols_if_init
+
+    @var(init=100.0)
+    def fund(self, t: Int) -> Money:
+        return self.fund(t - 1) + self.fee(t)
+
+
+class HalfFees(Fees):
+    """Two overrides that read the parent's formulas, each kept under a name of its own. The
+    parent's formula of ``fund`` reads this model's ``fund`` and ``fee``."""
+
+    fee_base = Fees.fee
+    fund_base = Fees.fund
+
+    @var
+    def fee(self, t: Int) -> Money:
+        return self.fee_base(t) * 0.5
+
+    @var(init=100.0)
+    def fund(self, t: Int) -> Money:
+        return self.fund_base(t) * 1.5
+
+    @var
+    def change(self, t: Int) -> Money:
+        return self.fee(t) - self.fee_base(t)
+
+
 def k_points(*ks: int, rem_m: int = 6) -> Any:
     """:func:`simple_model_points` with these values of ``k``, which may be 0."""
     points = simple_model_points(len(ks), rem_m)
@@ -1245,6 +1280,26 @@ class Guarded(Product):
     @var(init=0)
     def shares(self, t: Int) -> Int:
         return self.shares(t - 1) + where(t > 2, 12 // (t - 2), 0)  # type: ignore[operator]
+
+    @var
+    def each(self, t: Int) -> MoneyPerPolicy:
+        return where(self.mp.k > 0, self.mp.premium / self.mp.k, 0.0)
+
+    @var
+    def dear(self, t: Int) -> Factor:
+        return where((self.mp.k > 0) & (12.0 / self.mp.k > 5.0), 1.0, 0.0)  # type: ignore[return-value]
+
+    @var
+    def cheap(self, t: Int) -> Factor:
+        return where((12.0 / self.mp.k < 5.0) | ~(self.mp.k > 0), 1.0, 0.0)  # type: ignore[return-value]
+
+    @var(init=0.0)
+    def paid(self, t: Int) -> Factor:
+        return self.paid(t - 1) + where(t > 2, 12.0 / (t - 2), 0.0)
+
+    @var(init=0.0)
+    def spot(self, t: Int) -> Rate[Annual]:
+        return where(t > 2, ann_spot(0.5, t - 2), self.spot(t - 1))
 
 
 class PhaseByK(Product):
@@ -1305,6 +1360,75 @@ class StartByK(Product):
         return self.n(t - 1) + 1
 
 
+class HiddenByK(Product):
+    """The infinity that a ``/`` by zero gives, turned into an ordinary number by the formula
+    that reads it. Each variable divides by zero for a ``k`` of its own."""
+
+    model_point = SIMPLE_SCHEMA
+
+    @var
+    def capped(self, t: Int) -> MoneyPerPolicy:
+        return minimum(self.mp.premium / self.mp.k, self.mp.premium)
+
+    @var
+    def floored(self, t: Int) -> MoneyPerPolicy:
+        return maximum(-self.mp.premium / (self.mp.k - 1), -self.mp.premium)
+
+    @var
+    def compared(self, t: Int) -> Factor:
+        return where(1.0 / (self.mp.k - 2) > 0.5, 1.0, 0.0)  # type: ignore[return-value]
+
+    @var
+    def inverted(self, t: Int) -> Factor:
+        return 1.0 / (1.0 / (self.mp.k - 3))
+
+    @var
+    def decayed(self, t: Int) -> Factor:
+        return exp(-1.0 / (self.mp.k - 4))
+
+    @var
+    def forward(self, t: Int) -> Rate[Monthly]:
+        return minimum(fwd_rate(1.0, 1.0 * (self.mp.k - 5)), 1.0)
+
+    @var
+    def forward_annual(self, t: Int) -> Rate[Annual]:
+        return minimum(ann_fwd(1.0, 1.0 * (self.mp.k - 6)), 1.0)
+
+    @var
+    def spot(self, t: Int) -> Rate[Annual]:
+        return ann_spot(1.0, self.mp.k - 7)  # 1 ** -inf is 1
+
+
+class SharedRatio(Product):
+    """The infinity itself, stored."""
+
+    model_point = SIMPLE_SCHEMA
+
+    @var
+    def x(self, t: Int) -> Factor:
+        return 1.0 / (t - 3)  # type: ignore[operator]
+
+
+class SteppedRatio(Product):
+    """Two plain numbers in a recursion, where Python refuses to divide and Numba does not."""
+
+    model_point = SIMPLE_SCHEMA
+
+    @var(init=0.0)
+    def x(self, t: Int) -> Factor:
+        return self.x(t - 1) + minimum(1.0 / (t - 3), 1.0)  # type: ignore[operator]
+
+
+class RunRatio(Product):
+    """Two plain numbers in a variable without a time dimension, at a horizon of 6."""
+
+    model_point = SIMPLE_SCHEMA
+
+    @var
+    def x(self) -> Factor:
+        return minimum(1.0 / (self.run.horizon - 6), 1.0)
+
+
 ZERO_DIVISORS: list[tuple[type[Product], tuple[int, ...], str, str]] = [
     (PhaseByK, (0, 2, 0), "phase", "phase divides by zero in (t % mp.k); policies S00, S02"),
     (
@@ -1317,5 +1441,42 @@ ZERO_DIVISORS: list[tuple[type[Product], tuple[int, ...], str, str]] = [
     (SteppedByK, (4, 2, 5), "n", "n divides by zero in (t % (mp.k - t)); policies S01"),
     (SteppedPlain, (1, 1), "n", "n divides by zero in (12 % (t - 3))"),
     (StartByK, (2, 0), "n", "n divides by zero in (mp.rem_m // mp.k); policies S01"),
+    (HiddenByK, (0, 9), "capped", "capped divides by zero in (mp.premium / mp.k); policies S00"),
+    (
+        HiddenByK,
+        (9, 1),
+        "floored",
+        "floored divides by zero in ((-mp.premium) / (mp.k - 1)); policies S01",
+    ),
+    (HiddenByK, (2, 9), "compared", "compared divides by zero in (1.0 / (mp.k - 2)); policies S00"),
+    (
+        HiddenByK,
+        (9, 3),
+        "inverted",
+        "inverted divides by zero in (1.0 / (1.0 / (mp.k - 3))) or (1.0 / (mp.k - 3)); "
+        "policies S01",
+    ),
+    (HiddenByK, (4, 9), "decayed", "decayed divides by zero in (-1.0 / (mp.k - 4)); policies S00"),
+    (
+        HiddenByK,
+        (9, 5),
+        "forward",
+        "forward divides by zero in fwd_rate(1.0, (1.0 * (mp.k - 5))); policies S01",
+    ),
+    (
+        HiddenByK,
+        (6, 9),
+        "forward_annual",
+        "forward_annual divides by zero in ann_fwd(1.0, (1.0 * (mp.k - 6))); policies S00",
+    ),
+    (
+        HiddenByK,
+        (9, 7),
+        "spot",
+        "spot divides by zero in ann_spot(1.0, (mp.k - 7)); policies S01",
+    ),
+    (SharedRatio, (1, 1), "x", "x divides by zero in (1.0 / (t - 3)); policies S00, S01"),
+    (SteppedRatio, (1, 1), "x", "x divides by zero in (1.0 / (t - 3))"),
+    (RunRatio, (1, 1), "x", "x divides by zero in (1.0 / (run.horizon - 6))"),
 ]
 """A model, its policies' ``k``, the variable that fails and the whole message."""

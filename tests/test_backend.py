@@ -38,6 +38,7 @@ from halley import (
     run,
     var,
 )
+from halley.authoring import exp
 from halley.products.term_assurance import VALUATION_DATE, TermAssurance
 from halley.runtime import recompute, within
 from halley.runtime.run import backend_identity
@@ -52,6 +53,7 @@ from models import (
     Flows,
     Growth,
     Guarded,
+    HalfFees,
     Indexed,
     IntPowers,
     Inverted,
@@ -313,7 +315,7 @@ def test_non_finite_results_fail(tmp_path: Path) -> None:
 
         @var
         def x(self, t: Int) -> Factor:
-            return 1.0 / (t - t)
+            return exp(1000.0 * self.mp.k)
 
     with pytest.raises(RunError, match="x is not finite"):
         run(
@@ -392,17 +394,38 @@ def test_variables_attached_in_a_loop_are_variables_of_their_own(tmp_path: Path)
         assert res.lane("total", pid)[1:] == pytest.approx([amount * 0.07] * 12)
 
 
+def test_a_parents_formula_under_another_name(tmp_path: Path) -> None:
+    """An override reads the parent's formula from a variable of another name. The formula reads
+    the variables of the model that has it, so ``fund_base`` starts each month from this model's
+    ``fund``."""
+    res = run(
+        build(HalfFees),
+        model_points=simple_model_points(1, rem_m=3),
+        settings=RunSettings(valuation_date=VAL),
+        run_dir=tmp_path / "half",
+    )
+    want = {
+        "fee_base": [0.0, 10.0, 10.0, 10.0],
+        "fee": [0.0, 5.0, 5.0, 5.0],
+        "change": [0.0, -5.0, -5.0, -5.0],
+        "fund_base": [100.0, 105.0, 162.5, 248.75],
+        "fund": [100.0, 157.5, 243.75, 373.125],
+    }
+    assert {name: res.lane(name, "S00").tolist() for name in want} == want
+
+
 @pytest.mark.parametrize(
     ("model", "ks", "variable", "message"),
     ZERO_DIVISORS,
-    ids=[case[0].__name__ for case in ZERO_DIVISORS],
+    ids=[f"{case[0].__name__}.{case[2]}" for case in ZERO_DIVISORS],
 )
 def test_a_division_by_zero_stops_the_run(
     model: type[Product], ks: tuple[int, ...], variable: str, message: str, tmp_path: Path
 ) -> None:
     """``//`` and ``%`` by zero give 0 in NumPy, which nothing after them can tell from a right
-    0: the run stops with the variable, the division and the policies, of the first month that
-    fails inside a recursion. A divisor without a lane axis names no policies there."""
+    0, and ``/`` an infinity, which a comparison or ``minimum()`` hides: the run stops with the
+    variable, the division and the policies, of the first month that fails inside a recursion. A
+    divisor without a lane axis names no policies there."""
     with pytest.raises(RunError) as info:
         run(
             build(model),
@@ -416,7 +439,7 @@ def test_a_division_by_zero_stops_the_run(
 
 
 def test_a_division_by_zero_that_is_discarded_does_not_count(tmp_path: Path) -> None:
-    """k = 0, 2 and 3 over six months, and ``12 // (t - 2)`` from month 3."""
+    """k = 0, 2 and 3 over six months, and a division by ``t - 2`` from month 3."""
     res = run(
         build(Guarded),
         model_points=k_points(0, 2, 3),
@@ -428,6 +451,11 @@ def test_a_division_by_zero_that_is_discarded_does_not_count(tmp_path: Path) -> 
         "due": [[0, 0, 0, 0, 0, 0, 0], [0, 0, 1, 0, 1, 0, 0], [0, 0, 0, 1, 0, 0, 1]],
         "free": [[0, 1, 1, 1, 1, 1, 1], [0, 0, 0, 0, 1, 1, 1], [0, 0, 0, 0, 0, 0, 1]],
         "shares": [[0, 0, 0, 12, 18, 22, 25]] * 3,
+        "each": [[0] * 7, [0] + [10] * 6, [0] + [10] * 6],
+        "dear": [[0] * 7, [0] + [1] * 6, [0] * 7],
+        "cheap": [[0] + [1] * 6, [0] * 7, [0] + [1] * 6],
+        "paid": [[0, 0, 0, 12, 18, 22, 25]] * 3,
+        "spot": [[0, 0, 0, 4095, 63, 15, 7]] * 3,
     }
     for name, lanes in want.items():
         for pid, lane in zip(res.ids, lanes, strict=True):

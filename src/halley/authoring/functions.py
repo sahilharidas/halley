@@ -42,10 +42,9 @@ def where[T](cond: Bool | bool, a: float, b: T) -> T: ...
 def where[T](cond: Bool | bool, a: T, b: T) -> T: ...
 def where(cond: Any, a: Any, b: Any) -> Any:
     """``a`` where ``cond`` holds, otherwise ``b``. Both branches are evaluated and the unused
-    one is discarded: a division by zero there does not count, so ``where(k > 0, t % k, 0)`` is
-    0 for a ``k`` of 0. A table key or an ``at()`` month outside its range stops the run from
-    the unused branch too, and so, on the NumPy backend, does a ``/`` by zero between two plain
-    numbers, such as ``1.0 / (t - 3)`` inside a recursion."""
+    one is discarded: a division by zero there does not count, so ``where(k > 0, x / k, 0.0)`` is
+    0 for a ``k`` of 0, where ``x / k`` alone stops the run. A table key or an ``at()`` month
+    outside its range stops the run from the unused branch too."""
     loc = current_loc()
     return Sym(ir.Where(loc, as_node(cond, loc), as_node(a, loc), as_node(b, loc)))
 

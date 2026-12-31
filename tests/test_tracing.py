@@ -20,6 +20,7 @@ from halley import (
     Static,
     Table,
     build,
+    sum_t,
     trace,
     var,
     where,
@@ -29,7 +30,7 @@ from halley.ir import MpField, RunConst, VarRead, graph_hash, render, walk
 from halley.products.annuity import CPILinkedAnnuity, LevelAnnuity
 from halley.products.lifelib_basic_term import BasicTerm
 from halley.products.term_assurance import TermAssurance
-from models import SHARES, SIMPLE_SCHEMA, Attached, Growth, premium_share
+from models import SHARES, SIMPLE_SCHEMA, Attached, Fees, Growth, HalfFees, premium_share
 
 TERM_ASSURANCE_HASH = "33e332cf057ec6340f79c6d88e0750a82d3b641608ce4a1c86d83e83d3bb5a14"
 BASIC_TERM_HASH = "acc1e97143421b336d55ebb3c10b4a1fc17405a3e5a3992ff71f0929f383e1c0"
@@ -583,6 +584,146 @@ def test_a_variable_has_the_name_of_its_class_attribute() -> None:
         trace(Spaced)
     assert info.value.loc is not None
     assert info.value.loc.function == "premium_share.<locals>.made"
+
+
+class HalfOfParent(Fees):
+    @var
+    def fee(self, t: Int) -> Money:
+        return super().fee(t) * 0.5
+
+
+class ChangeFromParent(Fees):
+    @var
+    def fee(self, t: Int) -> Money:
+        return self.mp.premium * self.mp.pols_if_init * 0.5
+
+    @var
+    def change(self, t: Int) -> Money:
+        return self.fee(t) - super().fee(t)
+
+
+class AfterParent(Fees):
+    @var(init=100.0)
+    def fund(self, t: Int) -> Money:
+        return super().fund(t - 1) + self.fee(t) * 2.0
+
+
+class TotalOfParent(Fees):
+    @var
+    def fee(self, t: Int) -> Money:
+        return self.mp.premium * self.mp.pols_if_init * 0.5
+
+    @var
+    def total(self) -> Money:
+        return sum_t(super().fee)
+
+
+class TwiceParent(Fees):
+    """Reads ``fee`` with ``super()`` and does not override it: the model's own ``fee``."""
+
+    @var
+    def twice(self, t: Int) -> Money:
+        return super().fee(t) * 2.0
+
+
+class TwiceHalf(TwiceParent):
+    """Overrides it below the class that reads it."""
+
+    @var
+    def fee(self, t: Int) -> Money:
+        return self.mp.premium * self.mp.pols_if_init * 0.5
+
+
+@pytest.mark.parametrize(
+    ("model", "read", "reader"),
+    [
+        (HalfOfParent, "fee", "HalfOfParent.fee"),
+        (ChangeFromParent, "fee", "ChangeFromParent.change"),
+        (AfterParent, "fund", "AfterParent.fund"),
+        (TotalOfParent, "fee", "TotalOfParent.total"),
+        (TwiceHalf, "fee", "TwiceParent.twice"),
+    ],
+)
+def test_super_does_not_read_the_formula_a_model_overrides(
+    model: type[Product], read: str, reader: str
+) -> None:
+    """A formula reads a variable by its name, so ``super().fee(t)`` in a model that overrides
+    ``fee`` was the model's own ``fee``, without a word: ``self.fee(t) - super().fee(t)`` was 0. It
+    is refused where it is read."""
+    with pytest.raises(BuildError) as info:
+        trace(model)
+    assert info.value.message == (
+        f"super().{read} is the {read} of Fees, and a formula of {model.__name__} can read only "
+        f"its own {read}; keep the formula of Fees in a variable of another name ({read}_base = "
+        f"Fees.{read} in the class body) and read that"
+    )
+    assert info.value.loc is not None
+    assert info.value.loc.function == reader
+
+
+def test_a_parents_formula_can_be_read() -> None:
+    """With ``super()`` where the model does not override the variable, and otherwise under
+    another name, which leaves the parent's own variables as they were."""
+    assert render(trace(TwiceParent).variables["twice"].expr) == "(fee(t) * 2.0)"
+    before = graph_hash(trace(Fees))
+    g = trace(HalfFees)
+    assert list(g.variables) == ["fee", "fund", "fee_base", "fund_base", "change"]
+    assert render(g.variables["fee"].expr) == "(fee_base(t) * 0.5)"
+    assert render(g.variables["fund_base"].expr) == "(fund(t-1) + fee(t))"
+    assert render(g.variables["change"].expr) == "(fee(t) - fee_base(t))"
+    assert graph_hash(trace(Fees)) == before
+
+    class Halving(Growth):
+        @var(init=lambda mp: mp.pols_if_init, role="in_force")
+        def x(self, t: Int) -> Count:
+            return super().x(t - 1) * 0.5
+
+    # a copy of x would carry its role, which one variable may have, so none is suggested
+    with pytest.raises(
+        BuildError, match=r"keep the formula of Growth in a variable of another name and read that"
+    ):
+        trace(Halving)
+
+
+def test_two_tables_or_scenario_inputs_of_one_name_are_refused() -> None:
+    """The last of them would be used, and the bounds and rules of the other not checked."""
+    share = Table("share", keys=(), columns=(Column("v", "Factor", ge=0, le=1),))
+    unbounded = Table("share", keys=(), columns=(Column("v", "Factor"),))
+    shock = ScenarioInput("shock", "Factor", le=1.0)
+
+    class Shared(Product):
+        model_point = SIMPLE_SCHEMA
+        assumption_tables = (share, share)  # one declaration, listed twice
+        scenario_inputs = (shock, shock)
+
+        @var
+        def x(self, t: Int) -> Money:
+            return self.mp.premium * self.mp.pols_if_init * self.tables.share.v
+
+    trace(Shared)
+
+    class TwoTables(Shared):
+        assumption_tables = (share, unbounded)
+
+    class TwoInputs(Shared):
+        scenario_inputs = (shock, ScenarioInput("shock", "Factor"))
+
+    class TwoCurves(NewGroup):
+        scenario_inputs = (*NewGroup.scenario_inputs, ScenarioInput("p_l", "Factor"))
+
+    for model, two in (
+        (TwoTables, "tables named share"),
+        (TwoInputs, "scenario inputs named shock"),
+        (TwoCurves, "scenario inputs named p_l"),
+    ):
+        with pytest.raises(BuildError) as info:
+            trace(model)
+        assert info.value.message == (
+            f"{model.__qualname__} declares two {two}; rename one of them, or leave out the one "
+            "the other replaces"
+        )
+        assert info.value.loc is not None
+        assert info.value.loc.function == model.__qualname__
 
 
 def test_unknown_and_unreadable_fields() -> None:
