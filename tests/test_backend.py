@@ -43,20 +43,28 @@ from halley.runtime import recompute, within
 from halley.runtime.run import backend_identity
 from models import (
     POWER_DEN,
+    SHARES,
     SIMPLE_SCHEMA,
     VAL,
+    ZERO_DIVISORS,
+    Attached,
     Expensed,
+    Flows,
     Growth,
+    Guarded,
     Indexed,
     IntPowers,
     Inverted,
     Margin,
     Powered,
+    Regions,
     closed_form_expensed,
     closed_form_growth,
     int_powers_expected,
+    k_points,
     margin_table,
     powered_model_points,
+    region_points,
     run_growth,
     scenario_file,
     simple_model_points,
@@ -329,6 +337,102 @@ def test_fixed_month_outside_the_horizon_fails(tmp_path: Path) -> None:
             settings=RunSettings(valuation_date=VAL),
             run_dir=tmp_path / "late",
         )
+
+
+def test_enum_fields_are_compared_by_value(tmp_path: Path) -> None:
+    """``==`` and ``!=`` of two enum fields compare their values, not each value's position in
+    its own field's list, in whole mode, in a recursion and between the fields of a
+    ``where()``. The interpreter compares strings, and agrees."""
+    compiled = build(Regions)
+    res = run(
+        compiled,
+        model_points=region_points(),
+        settings=RunSettings(valuation_date=VAL),
+        run_dir=tmp_path / "regions",
+    )
+    want = {  # R0 to R3
+        "at_home": [[1.0], [1.0], [0.0], [0.0]],
+        "away": [[0.0], [0.0], [1.0], [1.0]],
+        "same_list": [[1.0], [0.0], [0.0], [1.0]],
+        # the home's region against the garage's to month 2, the branch's after
+        "moved": [[0.0, 1.0, 1.0, 0.0, 0.0]] * 2 + [[0.0, 0.0, 0.0, 1.0, 1.0], [0.0] * 5],
+        "months_away": [[0.0] * 5] * 2 + [[0.0, 1.0, 2.0, 3.0, 4.0]] * 2,
+    }
+    for name, lanes in want.items():
+        for pid, lane in zip(res.ids, lanes, strict=True):
+            assert res.lane(name, pid).tolist() == lane, (name, pid)
+            again = [recompute(res, pid, name, t) for t in range(len(lane))]
+            assert again == lane, (name, pid)
+    assert "(M_home == M_mail)" in compiled.source  # one list, one order: as they are stored
+
+
+def test_the_two_sums_of_a_flow_another_variable_reads(tmp_path: Path) -> None:
+    """A flow of 10, 40 and 90 a month over six months: 7 of them from t = 0, 6 from t = 1."""
+    res = run(
+        build(Flows),
+        model_points=simple_model_points(rem_m=6),
+        settings=RunSettings(valuation_date=VAL),
+        run_dir=tmp_path / "flows",
+    )
+    assert [res.lane("from_0", p)[0] for p in res.ids] == [70.0, 280.0, 630.0]
+    assert [res.lane("from_1", p)[0] for p in res.ids] == [60.0, 240.0, 540.0]
+
+
+def test_variables_attached_in_a_loop_are_variables_of_their_own(tmp_path: Path) -> None:
+    """1%, 2% and 4% of 10, 40 and 90: 7% in all."""
+    res = run(
+        build(Attached),
+        model_points=simple_model_points(),
+        settings=RunSettings(valuation_date=VAL),
+        run_dir=tmp_path / "attached",
+    )
+    for pid, amount in zip(res.ids, (10.0, 40.0, 90.0), strict=True):
+        for name, share in SHARES.items():
+            assert res.lane(name, pid).tolist() == [0.0] + [amount * share] * 12, (name, pid)
+        assert res.lane("total", pid)[1:] == pytest.approx([amount * 0.07] * 12)
+
+
+@pytest.mark.parametrize(
+    ("model", "ks", "variable", "message"),
+    ZERO_DIVISORS,
+    ids=[case[0].__name__ for case in ZERO_DIVISORS],
+)
+def test_a_division_by_zero_stops_the_run(
+    model: type[Product], ks: tuple[int, ...], variable: str, message: str, tmp_path: Path
+) -> None:
+    """``//`` and ``%`` by zero give 0 in NumPy, which nothing after them can tell from a right
+    0: the run stops with the variable, the division and the policies, of the first month that
+    fails inside a recursion. A divisor without a lane axis names no policies there."""
+    with pytest.raises(RunError) as info:
+        run(
+            build(model),
+            model_points=k_points(*ks),
+            settings=RunSettings(valuation_date=VAL),
+            run_dir=tmp_path / "run",
+        )
+    assert info.value.message == message
+    assert info.value.loc is not None
+    assert info.value.loc.function == f"{model.__qualname__}.{variable}"
+
+
+def test_a_division_by_zero_that_is_discarded_does_not_count(tmp_path: Path) -> None:
+    """k = 0, 2 and 3 over six months, and ``12 // (t - 2)`` from month 3."""
+    res = run(
+        build(Guarded),
+        model_points=k_points(0, 2, 3),
+        settings=RunSettings(valuation_date=VAL),
+        run_dir=tmp_path / "guarded",
+    )
+    want = {
+        "phase": [[0, -1, -1, -1, -1, -1, -1], [0, 1, 0, 1, 0, 1, 0], [0, 1, 2, 0, 1, 2, 0]],
+        "due": [[0, 0, 0, 0, 0, 0, 0], [0, 0, 1, 0, 1, 0, 0], [0, 0, 0, 1, 0, 0, 1]],
+        "free": [[0, 1, 1, 1, 1, 1, 1], [0, 0, 0, 0, 1, 1, 1], [0, 0, 0, 0, 0, 0, 1]],
+        "shares": [[0, 0, 0, 12, 18, 22, 25]] * 3,
+    }
+    for name, lanes in want.items():
+        for pid, lane in zip(res.ids, lanes, strict=True):
+            assert res.lane(name, pid).tolist() == lane, (name, pid)
+            assert [recompute(res, pid, name, t) for t in range(7)] == lane, (name, pid)
 
 
 def test_a_table_named_path_stays_in_the_run_identity(tmp_path: Path) -> None:

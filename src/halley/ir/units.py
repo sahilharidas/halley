@@ -141,6 +141,10 @@ _QUOTIENTS: Final[dict[tuple[Unit, Unit], Unit]] = {
 
 _CC_HINT: Final = "a continuously compounded rate accumulates through cc_discount()"
 _CU_HINT: Final = "coverage units are not money; convert with as_cu()"
+_ENUM_HINT: Final = (
+    "the values of an enum have no order; compare them with == or !=, or read a rank for each "
+    "from a table"
+)
 
 _HINTS: Final[dict[tuple[str, frozenset[Unit]], str]] = {
     ("mul", frozenset({COUNT, PROB_ANNUAL})): "an annual probability cannot multiply a count in "
@@ -165,6 +169,10 @@ _HINTS: Final[dict[tuple[str, frozenset[Unit]], str]] = {
     ("add", frozenset({INTEGER, RATE_ANNUAL_CC})): _CC_HINT,
     ("sub", frozenset({NUMBER, RATE_ANNUAL_CC})): _CC_HINT,
     ("sub", frozenset({INTEGER, RATE_ANNUAL_CC})): _CC_HINT,
+    ("lt", frozenset({ENUM})): _ENUM_HINT,
+    ("le", frozenset({ENUM})): _ENUM_HINT,
+    ("gt", frozenset({ENUM})): _ENUM_HINT,
+    ("ge", frozenset({ENUM})): _ENUM_HINT,
 }
 
 _SYMBOLS: Final[dict[str, str]] = {
@@ -256,6 +264,8 @@ def binary_unit(op: str, a: Unit, b: Unit, loc: Loc | None = None) -> Unit:
             return FACTOR
         raise _fail(op, a, b, loc)
     if op in ("lt", "le", "gt", "ge", "eq", "ne"):
+        if a == b == ENUM and op not in ("eq", "ne"):
+            raise _fail(op, a, b, loc)
         if a == b and a != BOOL:
             return BOOL
         if a in (BOOL, ENUM) or b in (BOOL, ENUM):

@@ -42,7 +42,10 @@ def where[T](cond: Bool | bool, a: float, b: T) -> T: ...
 def where[T](cond: Bool | bool, a: T, b: T) -> T: ...
 def where(cond: Any, a: Any, b: Any) -> Any:
     """``a`` where ``cond`` holds, otherwise ``b``. Both branches are evaluated and the unused
-    one discarded, so a division in a branch must be guarded in the branch itself."""
+    one is discarded: a division by zero there does not count, so ``where(k > 0, t % k, 0)`` is
+    0 for a ``k`` of 0. A table key or an ``at()`` month outside its range stops the run from
+    the unused branch too, and so, on the NumPy backend, does a ``/`` by zero between two plain
+    numbers, such as ``1.0 / (t - 3)`` inside a recursion."""
     loc = current_loc()
     return Sym(ir.Where(loc, as_node(cond, loc), as_node(a, loc), as_node(b, loc)))
 
@@ -57,7 +60,10 @@ def at[T](x: Callable[[Int], T], index: Int | int) -> T:
 
 
 def sum_t[T](x: Callable[[Int], T]) -> T:
-    """The sum of a time variable over its domain, in ascending ``t`` and in a fixed order."""
+    """The sum of a time variable over its domain, in ascending ``t`` and in a fixed order: months
+    ``1..H``, or ``0..H`` for a variable that has an ``init`` or ``terminal`` value or declares
+    ``domain="state"``. A variable that has a month 0 only because another formula needs it at
+    ``t = 0`` is a build error here, so a total does not depend on who else reads ``x``."""
     loc = current_loc()
     if not isinstance(x, BoundVar) or not x.var.has_time:
         raise BuildError("sum_t() takes a variable with a time dimension, as sum_t(self.x)", loc)

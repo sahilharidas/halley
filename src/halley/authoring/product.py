@@ -9,6 +9,7 @@ error until the subclass resolves it (D9).
 
 from __future__ import annotations
 
+import copy
 import inspect
 import typing
 from collections.abc import Callable, Mapping
@@ -93,6 +94,12 @@ class VarDef:
     def __set_name__(self, owner: type, name: str) -> None:
         self.name = name
 
+    def named(self, name: str) -> VarDef:
+        """The same declaration under another name."""
+        out = copy.copy(self)
+        out.name = name
+        return out
+
     def __get__(self, obj: object, objtype: type | None = None) -> Any:
         if obj is None:
             return self
@@ -171,9 +178,9 @@ def var[F: Callable[..., Any]](
     member of its own recursive component. ``timing`` says when within month ``t`` a cash flow
     is paid: ``start``, ``mid`` or ``end``. ``role`` names the in-force count, the decrements
     and the reserve for the built-in invariants. ``domain="state"`` declares a value defined
-    from ``t = 0`` (a variable with an init or terminal value, or one another formula needs at
-    ``t = 0``, is a state without saying so); every other variable is a month quantity, defined
-    from ``t = 1``.
+    from ``t = 0``. A variable with an init or terminal value is a state without saying so, and
+    so is one that another formula needs at ``t = 0``, but ``sum_t`` takes the second kind only
+    once it says so. Every other variable is a month quantity, defined from ``t = 1``.
     """
 
     def wrap(f: F) -> F:

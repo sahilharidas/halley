@@ -29,7 +29,7 @@ from halley.ir import MpField, RunConst, VarRead, graph_hash, render, walk
 from halley.products.annuity import CPILinkedAnnuity, LevelAnnuity
 from halley.products.lifelib_basic_term import BasicTerm
 from halley.products.term_assurance import TermAssurance
-from models import SIMPLE_SCHEMA, Growth
+from models import SHARES, SIMPLE_SCHEMA, Attached, Growth, premium_share
 
 TERM_ASSURANCE_HASH = "33e332cf057ec6340f79c6d88e0750a82d3b641608ce4a1c86d83e83d3bb5a14"
 BASIC_TERM_HASH = "acc1e97143421b336d55ebb3c10b4a1fc17405a3e5a3992ff71f0929f383e1c0"
@@ -494,6 +494,95 @@ def test_tables_and_scenario_inputs_are_tuples_of_their_class() -> None:
         trace(OneScenario)
     assert info.value.loc is not None
     assert info.value.loc.function.endswith("OneScenario")
+
+
+def test_table_columns_that_share_a_generated_name_are_refused() -> None:
+    """In the generated code a column is ``<table>__<column>``, so ``new__factor`` of table
+    ``rates`` and ``factor`` of table ``rates__new`` would be read for each other."""
+
+    class Clash(Product):
+        model_point = SIMPLE_SCHEMA
+        assumption_tables = (
+            Table("rates", keys=(), columns=(Column("new__factor", "Factor"),)),
+            Table("rates__new", keys=(), columns=(Column("factor", "Factor"),)),
+        )
+
+        @var
+        def x(self, t: Int) -> Money:
+            return self.mp.premium * self.mp.pols_if_init * self.tables.rates.new__factor
+
+    with pytest.raises(
+        BuildError,
+        match=r"declares column new__factor of table rates and column factor of table rates__new, "
+        r"which would both be rates__new__factor in the generated code; rename one of them",
+    ) as info:
+        trace(Clash)
+    assert info.value.loc is not None
+    assert info.value.loc.function.endswith("Clash")
+
+    class Apart(Clash):
+        assumption_tables = (
+            Table("rates", keys=(), columns=(Column("new__factor", "Factor"),)),
+            Table("rates__new", keys=(), columns=(Column("new__factor", "Factor"),)),
+        )
+
+    trace(Apart)
+
+
+def test_a_variable_has_the_name_of_its_class_attribute() -> None:
+    """A formula reads a variable by a class attribute, so the attribute is the variable's name
+    however the variable got there: with ``setattr``, which tells it nothing of its name; under
+    two names in one class body; or in two classes under different names."""
+    g = trace(Attached)
+    assert list(g.variables) == ["total", *SHARES]
+    assert [v.name for v in g.variables.values()] == list(g.variables)
+    assert render(g.variables["total"].expr) == "((admin(t) + claims(t)) + sales(t))"
+    for name, share in SHARES.items():
+        assert render(g.variables[name].expr).endswith(f" * {share})")
+
+    shared = premium_share(0.5)
+
+    class First(Product):
+        model_point = SIMPLE_SCHEMA
+        early = shared
+        late = early
+
+        @var
+        def x(self, t: Int) -> Money:
+            return self.early(t) + self.late(t)
+
+    class Second(Product):
+        model_point = SIMPLE_SCHEMA
+        other = shared
+
+        @var
+        def x(self, t: Int) -> Money:
+            return self.other(t) * 2.0
+
+    for _ in range(2):  # building one class leaves the other's names alone
+        first, second = trace(First), trace(Second)
+        assert list(first.variables) == ["early", "late", "x"]
+        assert render(first.variables["x"].expr) == "(early(t) + late(t))"
+        assert list(second.variables) == ["other", "x"]
+        assert render(second.variables["x"].expr) == "(other(t) * 2.0)"
+
+    class Dearer(Attached):
+        pass
+
+    Dearer.claims = premium_share(0.03)
+    assert render(trace(Dearer).variables["claims"].expr).endswith(" * 0.03)")
+    assert render(trace(Attached).variables["claims"].expr).endswith(" * 0.02)")
+
+    class Spaced(Product):
+        model_point = SIMPLE_SCHEMA
+
+    setattr(Spaced, "two words", premium_share(0.1))
+    with pytest.raises(
+        BuildError, match=r"binds a @var to 'two words', which is not a name a variable can have"
+    ) as info:
+        trace(Spaced)
+    assert info.value.loc is not None
+    assert info.value.loc.function == "premium_share.<locals>.made"
 
 
 def test_unknown_and_unreadable_fields() -> None:

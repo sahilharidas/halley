@@ -8,8 +8,10 @@ Domains. A variable with a time dimension is a *state*, defined from ``t = 0``, 
 init or terminal value, declares ``domain="state"``, or when another formula needs its value at
 ``t = 0`` (reads it at ``t-1`` from month 1, or at ``t`` from a state, or with ``at(x, 0)``).
 Every other variable is a *month quantity*, defined from ``t = 1`` and stored as 0 at ``t = 0``.
-A read outside a variable's domain is an error. The group series an aggregation stage reads are
-inputs whose domain the declaration fixes; a read outside it is an error in the same way.
+A read outside a variable's domain is an error, and so is a ``sum_t`` of a variable that is a state
+only because another formula needs it at ``t = 0``: the total would depend on who else reads it.
+The group series an aggregation stage reads are inputs whose domain the declaration fixes; a read
+outside it is an error in the same way.
 """
 
 from __future__ import annotations
@@ -107,7 +109,10 @@ class _Checker:
         if isinstance(node, ir.Unary):
             return units.unary_unit(node.op, self.unit_of(node.a), loc)
         if isinstance(node, ir.Binary):
-            return units.binary_unit(node.op, self.unit_of(node.a), self.unit_of(node.b), loc)
+            unit = units.binary_unit(node.op, self.unit_of(node.a), self.unit_of(node.b), loc)
+            if node.a.unit == units.ENUM:  # == and != are all that two enums take
+                self._enum_comparison(node)
+            return unit
         if isinstance(node, ir.Where):
             return units.where_unit(
                 self.unit_of(node.cond), self.unit_of(node.a), self.unit_of(node.b), loc
@@ -196,6 +201,53 @@ class _Checker:
                 "key's order",
                 loc,
             )
+
+    def _enum_comparison(self, node: ir.Binary) -> None:
+        """``==`` or ``!=`` of two enums compares their values. The generated code holds a
+        field's code, its position in the field's own list, and the two sides may list their
+        values differently, so each field is read by its positions in one list of both sides'
+        values (:attr:`~halley.ir.MpField.codes`) where those are not its codes already."""
+        lists = [*self._enum_lists(node.a, node.loc), *self._enum_lists(node.b, node.loc)]
+        values = list(dict.fromkeys(value for enum in lists for value in enum))
+        node.a, node.b = self._recoded(node.a, values), self._recoded(node.b, values)
+
+    def _enum_lists(self, node: ir.Node, loc: Loc | None) -> list[tuple[str, ...]]:
+        """The values each field in one side of an enum comparison lists. The side is a model
+        point field or a ``where()`` between such fields (a string is refused as the code is
+        generated): anything else, such as a ``minimum()`` of two codes, holds no value."""
+        if isinstance(node, ir.Where):
+            return [*self._enum_lists(node.a, loc), *self._enum_lists(node.b, loc)]
+        if isinstance(node, ir.Const) and isinstance(node.value, str):
+            return []
+        enum = self.graph.fields[node.name].enum if isinstance(node, ir.MpField) else None
+        if enum is None:
+            raise BuildError(
+                "an enum in a comparison is a model point field or a where() between such "
+                f"fields, not {ir.render(node)}",
+                loc,
+            )
+        return [enum]
+
+    def _recoded(self, node: ir.Node, values: list[str]) -> ir.Node:
+        """One side of an enum comparison with its fields read by their positions in
+        ``values``. The nodes that change are copies: a formula may use the field elsewhere, as
+        a table key."""
+        out: ir.Node
+        if isinstance(node, ir.Where):
+            a, b = self._recoded(node.a, values), self._recoded(node.b, values)
+            if a is node.a and b is node.b:
+                return node
+            out = ir.Where(node.loc, node.cond, a, b)
+        elif isinstance(node, ir.MpField):
+            codes = tuple(values.index(v) for v in self.graph.fields[node.name].enum or ())
+            if codes == tuple(range(len(codes))):
+                return node
+            out = ir.MpField(node.loc, node.name)
+            out.codes = codes
+        else:
+            return node
+        out.unit = units.ENUM
+        return out
 
     # ------------------------------------------------------------------ dims per node
     def dims_of(self, node: ir.Node, dims: dict[str, Dims]) -> Dims:
@@ -555,6 +607,18 @@ def _check_domains(variables: dict[str, ir.Variable], edges: list[_Edge]) -> Non
                     f"({ir.render(why[2])})",
                     why[2].loc,
                 )
+    # a sum over the domain does not take its first month from another formula's read: a variable
+    # demanded at t = 0 is not a state by its own declaration
+    for e in edges:
+        why = next((d for d in demands if d[1] == e.target), None)
+        if isinstance(e.node, ir.SumT) and why is not None:
+            raise BuildError(
+                f"{ir.render(e.node)} would add month 0 of {e.target} only because {why[0]} needs "
+                f"it at t = 0 ({ir.render(why[2])}); declare {e.target} @var(domain='state') to "
+                f"sum it from t = 0, or, to sum it from t = 1, sum another variable that returns "
+                f"self.{e.target}(t)",
+                e.node.loc,
+            )
     # every relative read stays inside the target's domain
     for e in edges:
         if e.offset is None:

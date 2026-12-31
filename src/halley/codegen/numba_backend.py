@@ -21,10 +21,11 @@ before a table read it tests each key against its declared range, before an ``at
 ``scen.at`` or ``series.at`` read it tests the month, each into a temporary computed before the
 statement that reads it, and on a failure it records the check in per-lane error arrays (its
 place in the order the NumPy backend evaluates checks, and the range of the values that failed
-there) and reads 0 instead. After the kernel the wrapper raises the NumPy backend's text for the
-first failing check in that order, naming the lanes the NumPy backend names
-(:func:`raise_first`), then runs the NumPy backend's own probability check on the component's
-outputs; the finiteness check runs at the end, as there.
+there) and reads 0 instead. Before it stores a value it tests that the value does not come from
+a ``//`` or ``%`` by zero (``zero_division``). After the kernel the wrapper raises the NumPy
+backend's text for the first failing check in that order, naming the lanes the NumPy backend
+names (:func:`raise_first`), then runs the NumPy backend's own probability check on the
+component's outputs; the finiteness check runs at the end, as there.
 
 The module text is ``CompiledModel.source``. It is written to a real file, :func:`cache_dir`
 ``/ <ir_hash>-<sha256 of the text, 16 digits>.py`` (:func:`module_stem`), and imported from
@@ -58,9 +59,11 @@ from halley.codegen.numpy_backend import (
     ARRAY,
     BatchFn,
     LaneError,
+    division_text,
     negative_literal,
     run_batch,
     value_kind,
+    zero_division,
 )
 from halley.errors import BuildError, Loc
 from halley.ir import units
@@ -176,6 +179,8 @@ def raise_first(
             if scalar
             else f"scen.{name}.at(...) reads a month outside the scenario file"
         )
+    elif kind == "zero":
+        message = f"{variable} divides by zero in {params[0]}"
     else:  # series_at
         name, start = params
         last = lasts[name]
@@ -480,7 +485,8 @@ class _Generator:
         if isinstance(node, ir.SumT):
             return self.sum_t(node)
         if isinstance(node, ir.MpField):
-            return f"{self.field_array(node.name)}[0, p, 0]"
+            value = f"{self.field_array(node.name)}[0, p, 0]"
+            return value if node.codes is None else f"{node.codes}[{value}]"
         if isinstance(node, ir.TableLookup):
             return self.lookup(node, ctx)
         if isinstance(node, ir.ScenRead):
@@ -760,9 +766,15 @@ class _Generator:
 
     # ------------------------------------------------------------------ statements
     def store(self, name: str, row: str, value_node: ir.Node, ctx: _Ctx) -> list[str]:
-        """``V_x[row, p, s] = <value>`` after the checked reads it needs; an Int variable
-        takes a float value as NumPy's assignment casts it, truncated."""
+        """``V_x[row, p, s] = <value>`` after the check that no division by zero reaches the
+        value and the checked reads it needs; an Int variable takes a float value as NumPy's
+        assignment casts it, truncated."""
         self.pre = []
+        zero = zero_division(value_node)
+        if zero is not None:
+            holds = self.expr(zero, ctx)
+            pos = self.check("zero", zero, ctx, (division_text(value_node),))
+            self.pre += [f"if {holds}:", f"    _flag({pos}, {_i64(0)}, p, s, E_pos, E_lo, E_hi)"]
         value = self.expr(value_node, ctx)
         if self.vars[name].unit == units.INT and self.kind(value_node) == "float":
             value = f"np.int64({value})"

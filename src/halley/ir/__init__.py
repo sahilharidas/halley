@@ -84,6 +84,9 @@ class MpField(Node):
     """A model point field or a load-time derived field."""
 
     name: str
+    codes: tuple[int, ...] | None = field(default=None, init=False)  # checked
+    """For an enum field compared with one that lists its values differently: the number each of
+    the field's values has in the comparison, in place of its position in the field's list."""
 
 
 @dataclass(eq=False, slots=True)

@@ -39,7 +39,7 @@ from halley import (
 from halley.authoring import int_field, maximum, minimum
 from halley.ir import units as u
 from halley.products.term_assurance import MORT_TABLE, RATES, SCHEMA, TermAssurance
-from models import SIMPLE_SCHEMA, Expensed, Margin
+from models import SIMPLE_SCHEMA, Expensed, Flows, Margin
 
 
 def _fails(model: type[Product], match: str, error: type[Exception] = BuildError) -> Exception:
@@ -322,6 +322,100 @@ def test_an_enum_key_is_a_value_or_a_field_with_the_keys_values_in_order() -> No
             return self.tables.by_sex[where(t > 1, self.mp.sex2, self.mp.sex)] * 1.0
 
     check(trace(Chosen))
+
+
+def test_an_enum_is_compared_by_value_and_has_no_order() -> None:
+    """``==`` and ``!=`` take fields that list their values in any order. ``<`` and its like
+    would compare positions in each field's own list, and ``minimum()`` picks one of two
+    positions: neither is a value, and both are errors at the comparison."""
+
+    class Equal(Product):
+        model_point = ENUM_SCHEMA
+
+        @var
+        def x(self, t: Int) -> Factor:
+            chosen = where(t > 1, self.mp.sex, self.mp.sex_rev)
+            return where((chosen == self.mp.sex2) & (self.mp.sex != self.mp.band), 1.0, 0.0)  # type: ignore[return-value]
+
+    check(trace(Equal))
+
+    class Below(Product):
+        model_point = ENUM_SCHEMA
+
+        @var
+        def x(self, t: Int) -> Factor:
+            below = self.mp.sex < self.mp.sex_rev
+            return where(below, 1.0, 0.0)  # type: ignore[return-value]
+
+    exc = _fails(Below, r"^unit mismatch: enum < enum: the values of an enum have no", UnitError)
+    loc = getattr(exc, "loc", None)
+    assert loc is not None
+    assert loc.line == vars(Below)["x"].loc.line + 2  # two lines below the decorator
+
+    class Smallest(Product):
+        model_point = ENUM_SCHEMA
+
+        @var
+        def x(self, t: Int) -> Factor:
+            return where(minimum(self.mp.sex, self.mp.band) == self.mp.sex, 1.0, 0.0)  # type: ignore[return-value]
+
+    _fails(
+        Smallest,
+        r"^an enum in a comparison is a model point field or a where\(\) between such fields, "
+        r"not minimum\(mp\.sex, mp\.band\)",
+    )
+
+
+def test_a_sum_does_not_take_month_0_from_another_formulas_read() -> None:
+    """A month quantity that another formula reads at ``t - 1`` from month 1, or at a fixed
+    month 0, is computed at t = 0 too. A whole sum of it would then depend on who else reads
+    it, so it is an error at the sum that names the read, until the variable says that it is a
+    state or the sum takes a month quantity of its own."""
+
+    class Paid(Product):
+        model_point = SIMPLE_SCHEMA
+
+        @var
+        def flow(self, t: Int) -> Money:
+            return self.mp.premium * self.mp.pols_if_init
+
+        @var
+        def total(self) -> Money:
+            return sum_t(self.flow)
+
+    assert check(trace(Paid)).variables["flow"].start == 1
+
+    class Lagged(Paid):
+        @var
+        def last(self, t: Int) -> Money:
+            return self.flow(t - 1)
+
+    exc = _fails(
+        Lagged,
+        r"^sum_t\(flow\) would add month 0 of flow only because last needs it at t = 0 "
+        r"\(flow\(t-1\)\); declare flow @var\(domain='state'\) to sum it from t = 0, or, to sum "
+        r"it from t = 1, sum another variable that returns self\.flow\(t\)",
+    )
+    assert "Paid.total" in str(exc)
+
+    class Opening(Paid):
+        @var
+        def total(self) -> Money:
+            return sum_t(self.flow) - at(self.flow, 0)
+
+    _fails(Opening, r"only because total needs it at t = 0 \(at\(flow, 0\)\)")
+
+    class Balance(Paid):
+        """The read of a state at t = 0, inside its formula."""
+
+        @var(domain="state")
+        def held(self, t: Int) -> Money:
+            return self.flow(t) * 2.0
+
+    _fails(Balance, r"only because held needs it at t = 0 \(flow\(t\)\)")
+
+    graph = check(trace(Flows))
+    assert {n: graph.variables[n].start for n in ("flow", "flow_m")} == {"flow": 0, "flow_m": 1}
 
 
 def test_a_float_literal_is_not_an_int() -> None:

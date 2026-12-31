@@ -68,6 +68,8 @@ from halley.ir import units as u
         ("lt", u.INT, u.INTEGER, u.BOOL),
         ("gt", u.MONEY, u.INTEGER, u.BOOL),
         ("eq", u.INT, u.INT, u.BOOL),
+        ("eq", u.ENUM, u.ENUM, u.BOOL),
+        ("ne", u.ENUM, u.ENUM, u.BOOL),
         ("and", u.BOOL, u.BOOL, u.BOOL),
         # Index: ratios and differences of levels, scaling, comparison with a literal
         ("truediv", u.INDEX, u.INDEX, u.FACTOR),
@@ -115,6 +117,11 @@ def test_legal_combinations(op: str, a: u.Unit, b: u.Unit, expected: u.Unit) -> 
         ("pow", u.MONEY, u.INTEGER, "mismatch"),
         ("floordiv", u.MONEY, u.INTEGER, "mismatch"),
         ("lt", u.MONEY, u.COUNT, "mismatch"),
+        # an enum's values have no order
+        ("lt", u.ENUM, u.ENUM, "enum < enum: the values of an enum have no order"),
+        ("le", u.ENUM, u.ENUM, "no order; compare them with == or !="),
+        ("gt", u.ENUM, u.ENUM, "no order; compare them with == or !="),
+        ("ge", u.ENUM, u.ENUM, "no order; compare them with == or !="),
         ("and", u.BOOL, u.INT, "mismatch"),
         # coverage units are not money
         ("add", u.MONEY, u.COVERAGE_UNITS, "coverage units are not money; convert with as_cu"),

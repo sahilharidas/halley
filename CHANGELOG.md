@@ -4,6 +4,77 @@ Changes that a user of Halley's runs, run directories or authoring API can see. 
 decisions and their reasons live in the design documents; this file records what changed and
 when.
 
+## 0.2.1 (unreleased)
+
+Halley 0.2.0 ran six kinds of formula without an error or a warning and gave a wrong number, on
+both backends. So did 0.1.0, which has the NumPy backend only. Each now gives the right number or
+stops with an error that points at the model's source. No shipped product uses one: their values,
+IR hashes and run ids do not move.
+
+### Formulas 0.2.0 computed wrongly, now right
+
+- `==` and `!=` between two enum fields compare their values. 0.2.0 compared each value's
+  position in its own field's list, so the answer could be wrong wherever the two lists differ.
+  With `home` declared `enum=("NORTH", "EAST", "SOUTH")` and `garage` declared
+  `enum=("SOUTH", "NORTH")`, `where(self.mp.home == self.mp.garage, 0.0, self.mp.fee)` for a fee
+  of 50 gave 50, 50 and 0 for the policies NORTH/NORTH, SOUTH/SOUTH and NORTH/SOUTH, where 0, 0
+  and 50 are right (`recompute` and `explain` had it right). Such a model now stores other values
+  under the run id it had before (the identity holds the IR, which is unchanged), so compare its
+  runs with older ones by their values.
+- A variable is named after the class attribute that holds it. A `@var` attached with
+  `setattr()` kept the name of its function, so the variables that one function makes were all
+  one variable, with the last one's formula: loadings of 1%, 2% and 4% of 100, attached in a loop
+  as `admin`, `claims` and `sales`, added up to 12, where 7 is right. A model that holds one
+  `@var` under two names, in one class or in two, had the right values, but under the last of the
+  names only. The runs of either model now store each variable under its attribute's name, and
+  have another IR hash and other run ids. An attribute name that is not an identifier, which no
+  formula could read, is a BuildError.
+
+### Formulas 0.2.0 computed wrongly, now errors
+
+- Ordering two enum fields with `<`, `<=`, `>` or `>=` compared positions too: with `size`
+  declared `enum=("SMALL", "MEDIUM", "LARGE")` and `limit` declared `enum=("LARGE", "SMALL")`,
+  SMALL was below SMALL. The values of an enum have no order, so this is a UnitError at the
+  comparison; to compare by rank, read a rank for each value from a table keyed on the field. An
+  `==` or `!=` with a `minimum()` or `maximum()` of two enum fields, which picked one of two
+  positions, is a BuildError there.
+- `sum_t(x)` depended on who else reads `x`. A flow of 10 a month over 12 months added up to 120,
+  and to 130 once another variable read `self.flow(t - 1)`, because that read makes month 0 part
+  of the flow's domain. A sum over the domain of a variable that has a month 0 only because
+  another formula needs it is a BuildError at the sum, naming the read. Declare the variable
+  `@var(domain="state")` to sum it from t = 0; to sum it from t = 1, sum another variable that
+  returns `self.flow(t)`.
+- Two table columns could have one name between them in the generated code. Column `new__factor`
+  of table `rates` and column `factor` of table `rates__new` were both `rates__new__factor`: a
+  read of either gave the last table's values on the NumPy backend and the first's on the Numba
+  backend. This is a BuildError at the class, naming both columns.
+- `//` and `%` by zero gave 0. For a policy whose `k` is 0, `t % self.mp.k` was 0 in every month,
+  and `where(t % self.mp.k == 0, 1.0, 0.0)` was 1.0 in every month. The run now stops with a
+  RunError naming the policies, the variable and the division. A division whose result is
+  discarded does not count: `where(k > 0, t % k, 0)` and `(k > 0) & (t % k == 0)` run as before,
+  and `where(t > 3, 12 // (t - 3), 0)` inside a recursion now runs on the NumPy backend too, where
+  it stopped with a ZeroDivisionError.
+
+### Known limitations
+
+The list under 0.2.0 still holds, but for its item on the exceptions of the NumPy backend's
+Python arithmetic, of which the first item here is what remains.
+
+- A `/` by zero between two plain Python numbers in the NumPy backend's code (literals,
+  `self.run.*`, and `t` inside a recursive component) is a RunError reporting the
+  ZeroDivisionError there, even in the discarded branch of a `where()`, as in
+  `where(t > 3, 1.0 / (t - 3), 0.0)` inside a recursion. The Numba backend runs that formula, and
+  stops where the infinity or NaN is stored. `//` and `%` by zero are the same on both backends.
+- Any other `/` by zero gives an infinity or a NaN on both backends. The run stops where a
+  variable stores one ("x is not finite"), but not where a comparison, `minimum()` or `maximum()`
+  takes it in: `minimum(self.mp.prem / self.mp.k, self.mp.prem)` is `prem` for a policy whose `k`
+  is 0, without a word. Guard such a division with a `where()` on its divisor.
+- `super().cf(t)` in a formula reads the model's own `cf`, not the parent class's: in a class that
+  overrides `cf`, another variable's `self.cf(t) - super().cf(t)` is 0, without a word. Keep the
+  parent's formula in a variable of another name and read that.
+- Two tables, or two scenario inputs, declared under one name are not refused: the last
+  declaration is used, and the bounds and rules of the others are not checked.
+
 ## 0.2.0 (2026-12-31)
 
 ### Run ids of existing runs change
@@ -890,7 +961,10 @@ tray from, and the page keeps room at its end for the tray. The engine is unchan
   dimension), a zero divisor is a RunError reporting the ZeroDivisionError there, while the
   Numba backend gives inf, nan or 0. Stored, a float such value fails the finiteness check;
   in the discarded branch of a `where()`, as in the guarded `where(t > 3, 1.0 / (t - 3), 0.0)`
-  inside a recursion, the Numba run succeeds where the NumPy run fails.
+  inside a recursion, the Numba run succeeds where the NumPy run fails. This item left out the
+  wider case: wherever an operand of a `//` or `%` is an array, as in an ordinary formula over
+  the months, both backends gave 0 for a zero divisor without a word. 0.2.1 stops the run there
+  and narrows this item to `/`.
 - An input declared with unit `Int` but held as floats, a model point field of kind `number`, a
   scenario input or a group series, is not held to whole numbers; these are the only Int
   values that can hold a fraction (a float literal beside an Int is a UnitError). Used as a

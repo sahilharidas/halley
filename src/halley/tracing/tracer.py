@@ -47,6 +47,7 @@ def trace(model: type[Product], statics: dict[str, object] | None = None) -> ir.
             _class_loc(model),
         )
     resolved = _resolve_statics(model, statics or {})
+    _name_vars(model)
     var_defs = _collect_vars(model)
     if not var_defs:
         raise BuildError(f"{model.__qualname__} declares no @var")
@@ -57,6 +58,7 @@ def trace(model: type[Product], statics: dict[str, object] | None = None) -> ir.
     _require_tuple_of(model, "assumption_tables", Table)
     _require_tuple_of(model, "scenario_inputs", ScenarioInput)
     tables = {t.name: t.decl() for t in model.assumption_tables}
+    _check_column_names(model, tables)
     scenarios = {s.name: s.decl() for s in model.scenario_inputs}
     series = model.series_declarations()  # None for a projection: it has no self.series
     model.check_statics(resolved)  # a stage's disclosures that read the statics, say
@@ -248,6 +250,40 @@ _RESERVED_STATICS = {
 }
 """Names a build-time parameter may not take: ``build()`` takes them itself, so a parameter of
 that name could never be set."""
+
+
+def _name_vars(model: type[Product]) -> None:
+    """Name every ``@var`` after the class attribute that holds it, which is how formulas read
+    it. A class body names what it binds (``VarDef.__set_name__``), but ``setattr()`` does not, and
+    a ``@var`` bound twice, in one class or in two, keeps only the last name. An attribute whose
+    ``@var`` has another name is bound to a copy that has its own."""
+    for klass in model.__mro__:
+        for name, value in list(vars(klass).items()):
+            if isinstance(value, VarDef) and value.name != name:
+                if not name.isidentifier():
+                    raise BuildError(
+                        f"{klass.__qualname__} binds a @var to {name!r}, which is not a name a "
+                        "variable can have",
+                        value.loc,
+                    )
+                setattr(klass, name, value.named(name))
+
+
+def _check_column_names(model: type[Product], tables: dict[str, ir.TableDecl]) -> None:
+    """The generated code names a column ``<table>__<column>``, so two columns that come to one
+    name would be read for each other."""
+    seen: dict[str, str] = {}
+    for table in tables.values():
+        for column in table.columns:
+            name = f"{table.name}__{column.name}"
+            what = f"column {column.name} of table {table.name}"
+            other = seen.setdefault(name, what)
+            if other != what:
+                raise BuildError(
+                    f"{model.__qualname__} declares {other} and {what}, which would both be "
+                    f"{name} in the generated code; rename one of them",
+                    _class_loc(model),
+                )
 
 
 def _collect_vars(model: type[Product]) -> dict[str, VarDef]:

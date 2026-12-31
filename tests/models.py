@@ -1101,3 +1101,221 @@ class Roll(Recognise):
     @var
     def months(self) -> Int:
         return (self.group.tau0 - self.group.tau) + (self.group.i_acc + self.group.i_rec)
+
+
+# ------------------------------------------------- formulas Halley 0.2.0 computed wrongly
+
+REGIONS = ("NORTH", "EAST", "SOUTH")
+REGION_SCHEMA = Schema(
+    fields=(
+        Field("policy_id", "string", unique=True),
+        Field("home", "enum", enum=REGIONS),
+        Field("mail", "enum", enum=REGIONS),
+        Field("garage", "enum", enum=("SOUTH", "NORTH")),
+        Field("branch", "enum", enum=("WEST", "SOUTH")),
+        int_field("rem_m", ge=1, le=1000),
+    ),
+    horizon="rem_m",
+)
+
+
+class Regions(Product):
+    """Enum fields compared with each other. ``mail`` lists the values of ``home`` in its order;
+    ``garage`` lists two of them in another order, and ``branch`` one of them after a value of
+    its own."""
+
+    model_point = REGION_SCHEMA
+
+    @var
+    def at_home(self) -> Factor:
+        return where(self.mp.home == self.mp.garage, 1.0, 0.0)  # type: ignore[return-value] - literals
+
+    @var
+    def away(self) -> Factor:
+        return where(self.mp.home != self.mp.garage, 1.0, 0.0)  # type: ignore[return-value]
+
+    @var
+    def same_list(self) -> Factor:
+        return where(self.mp.home == self.mp.mail, 1.0, 0.0)  # type: ignore[return-value]
+
+    @var
+    def moved(self, t: Int) -> Factor:
+        region = where(t > 2, self.mp.branch, self.mp.home)
+        return where(region == self.mp.garage, 1.0, 0.0)  # type: ignore[return-value]
+
+    @var(init=0.0)
+    def months_away(self, t: Int) -> Factor:
+        return self.months_away(t - 1) + where(self.mp.home != self.mp.garage, 1.0, 0.0)
+
+
+def region_points() -> Any:
+    return pa.table(
+        {
+            "policy_id": ["R0", "R1", "R2", "R3"],
+            "home": ["NORTH", "SOUTH", "NORTH", "EAST"],
+            "mail": ["NORTH", "NORTH", "SOUTH", "EAST"],
+            "garage": ["NORTH", "SOUTH", "SOUTH", "NORTH"],
+            "branch": ["SOUTH", "WEST", "SOUTH", "WEST"],
+            "rem_m": pa.array([4] * 4, pa.int32()),
+        }
+    )
+
+
+class Flows(Product):
+    """The two sums of a flow that another variable reads at ``t - 1``: the flow declared a
+    state, from t = 0, and a month quantity that returns it, from t = 1."""
+
+    model_point = SIMPLE_SCHEMA
+
+    @var(domain="state")
+    def flow(self, t: Int) -> Money:
+        return self.mp.premium * self.mp.pols_if_init
+
+    @var
+    def flow_m(self, t: Int) -> Money:
+        return self.flow(t)
+
+    @var
+    def last_month(self, t: Int) -> Money:
+        return self.flow(t - 1)
+
+    @var
+    def from_0(self) -> Money:
+        return sum_t(self.flow)
+
+    @var
+    def from_1(self) -> Money:
+        return sum_t(self.flow_m)
+
+
+def premium_share(share: float) -> Any:
+    """A variable made by a function, to attach to a class under a name of its own."""
+
+    @var
+    def made(self: Any, t: Int) -> Money:
+        return self.mp.premium * self.mp.pols_if_init * share
+
+    return made
+
+
+class Attached(Product):
+    """Three variables made by one function and attached in a loop."""
+
+    model_point = SIMPLE_SCHEMA
+    admin: Any
+    claims: Any
+    sales: Any
+
+    @var
+    def total(self, t: Int) -> Money:
+        return self.admin(t) + self.claims(t) + self.sales(t)
+
+
+SHARES = {"admin": 0.01, "claims": 0.02, "sales": 0.04}
+for _name, _share in SHARES.items():
+    setattr(Attached, _name, premium_share(_share))
+
+
+def k_points(*ks: int, rem_m: int = 6) -> Any:
+    """:func:`simple_model_points` with these values of ``k``, which may be 0."""
+    points = simple_model_points(len(ks), rem_m)
+    return points.set_column(points.schema.get_field_index("k"), "k", pa.array(ks, pa.int32()))
+
+
+class Guarded(Product):
+    """Divisions by zero that no value comes from: in the branch ``where()`` discards, beside an
+    operand of ``&`` or ``|`` that settles the result, and of two plain numbers in a recursion
+    (``t - 2`` at t = 2)."""
+
+    model_point = SIMPLE_SCHEMA
+
+    @var
+    def phase(self, t: Int) -> Int:
+        return where(self.mp.k > 0, t % self.mp.k, -1)
+
+    @var
+    def due(self, t: Int) -> Factor:
+        k = self.mp.k
+        return where((k > 0) & (t % k == 0) & (t // k <= 2), 1.0, 0.0)  # type: ignore[return-value]
+
+    @var
+    def free(self, t: Int) -> Factor:
+        return where((t // self.mp.k > 1) | ~(self.mp.k > 0), 1.0, 0.0)  # type: ignore[return-value]
+
+    @var(init=0)
+    def shares(self, t: Int) -> Int:
+        return self.shares(t - 1) + where(t > 2, 12 // (t - 2), 0)  # type: ignore[operator]
+
+
+class PhaseByK(Product):
+    model_point = SIMPLE_SCHEMA
+
+    @var
+    def phase(self, t: Int) -> Int:
+        return t % self.mp.k
+
+
+class DueByK(Product):
+    """The 0 that a division by zero gives, hidden by the comparisons that read it."""
+
+    model_point = SIMPLE_SCHEMA
+
+    @var
+    def due(self, t: Int) -> Factor:
+        return where((t % self.mp.k == 0) | (t // self.mp.k < 1), 1.0, 0.0)  # type: ignore[return-value]
+
+
+class SharedStep(Product):
+    """No policy axis: the divisor is 0 at t = 3 for every policy."""
+
+    model_point = SIMPLE_SCHEMA
+
+    @var
+    def n(self, t: Int) -> Int:
+        return 12 // (t - 3)  # type: ignore[operator]
+
+
+class SteppedByK(Product):
+    """A recursion, which stops at the first month a divisor is 0."""
+
+    model_point = SIMPLE_SCHEMA
+
+    @var(init=0)
+    def n(self, t: Int) -> Int:
+        return self.n(t - 1) + t % (self.mp.k - t)
+
+
+class SteppedPlain(Product):
+    """Two plain numbers in a recursion: ``t`` is a Python int there."""
+
+    model_point = SIMPLE_SCHEMA
+
+    @var(init=0)
+    def n(self, t: Int) -> Int:
+        return self.n(t - 1) + 12 % (t - 3)  # type: ignore[operator]
+
+
+class StartByK(Product):
+    """A division in an ``init``."""
+
+    model_point = SIMPLE_SCHEMA
+
+    @var(init=lambda mp: mp.rem_m // mp.k)
+    def n(self, t: Int) -> Int:
+        return self.n(t - 1) + 1
+
+
+ZERO_DIVISORS: list[tuple[type[Product], tuple[int, ...], str, str]] = [
+    (PhaseByK, (0, 2, 0), "phase", "phase divides by zero in (t % mp.k); policies S00, S02"),
+    (
+        DueByK,
+        (3, 0),
+        "due",
+        "due divides by zero in (t % mp.k) or (t // mp.k); policies S01",
+    ),
+    (SharedStep, (1, 1), "n", "n divides by zero in (12 // (t - 3)); policies S00, S01"),
+    (SteppedByK, (4, 2, 5), "n", "n divides by zero in (t % (mp.k - t)); policies S01"),
+    (SteppedPlain, (1, 1), "n", "n divides by zero in (12 % (t - 3))"),
+    (StartByK, (2, 0), "n", "n divides by zero in (mp.rem_m // mp.k); policies S01"),
+]
+"""A model, its policies' ``k``, the variable that fails and the whole message."""

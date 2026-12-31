@@ -106,16 +106,23 @@ from models import (
     MEMBERS,
     SIMPLE_SCHEMA,
     VAL,
+    ZERO_DIVISORS,
+    Attached,
     Expensed,
+    Flows,
     Growth,
+    Guarded,
     Indexed,
     IntPowers,
     Inverted,
     Margin,
     Powered,
+    Regions,
     Release,
+    k_points,
     margin_table,
     powered_model_points,
+    region_points,
     release_bases,
     scenario_file,
     simple_model_points,
@@ -498,6 +505,33 @@ def test_the_engine_test_models(tmp_path: Path) -> None:
         if case == "growth":
             assert list(got.var("masked")[:5, 0, 0]) == [0.0, 0.0, 0.0, 1.0, 0.5]
             assert np.isfinite(got.arrays["ratio"]).all()
+
+
+def test_the_formulas_0_2_0_computed_wrongly(tmp_path: Path) -> None:
+    """Enum fields compared by value, the two sums of a flow another variable reads, variables
+    attached in a loop, and divisions by zero that no value comes from: ``test_backend.py``
+    holds the NumPy backend's values to the right ones."""
+    cases: dict[str, tuple[type[Product], Any]] = {
+        "regions": (Regions, region_points()),
+        "flows": (Flows, simple_model_points()),
+        "attached": (Attached, simple_model_points()),
+        "guarded": (Guarded, k_points(0, 2, 3)),
+    }
+    for case, (model, points) in cases.items():
+
+        def go(
+            backend: str, model: type[Product] = model, points: Any = points, case: str = case
+        ) -> RunResult:
+            return run(
+                built(model, backend),
+                model_points=points,
+                settings=RunSettings(valuation_date=VAL),
+                run_dir=tmp_path / f"{case}-{backend}",
+            )
+
+        on_both(go)
+    source = built(Regions, "numba").source
+    assert "(M_home[0, p, 0] == M_mail[0, p, 0])" in source  # one list, one order
 
 
 def test_not_of_plain_numbers(tmp_path: Path) -> None:
@@ -1057,6 +1091,27 @@ def test_a_key_that_leaves_its_table(
     assert err.loc is not None
     assert err.loc.function == f"{model.__qualname__}.{variable}"
     assert Path(err.loc.file) == Path(__file__)
+
+
+@pytest.mark.parametrize(
+    ("model", "ks", "variable", "message"),
+    ZERO_DIVISORS,
+    ids=[case[0].__name__ for case in ZERO_DIVISORS],
+)
+def test_a_division_by_zero(
+    model: type[Product], ks: tuple[int, ...], variable: str, message: str, tmp_path: Path
+) -> None:
+    err = same_error(
+        lambda backend: run(
+            build(model, backend=backend),
+            model_points=k_points(*ks),
+            settings=RunSettings(valuation_date=VAL),
+            run_dir=tmp_path / backend,
+        ),
+        f"^{re.escape(message)}$",
+    )
+    assert err.loc is not None
+    assert err.loc.function == f"{model.__qualname__}.{variable}"
 
 
 def test_a_non_finite_result(tmp_path: Path) -> None:

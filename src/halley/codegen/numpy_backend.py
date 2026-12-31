@@ -9,16 +9,17 @@ have the order the model wrote (D19), and it is saved beside the run for inspect
 aggregation stage the policies of a batch are groups, and each group series the stage reads
 arrives as one more input array, ``Y_<name>``, shaped like a variable of its dimensions.
 
-Run-time checks live here too: probabilities in [0, 1], lookup keys inside their table, results
-finite. Each failure is a :class:`~halley.errors.RunError` that names the variable and its source
-line, never a line of generated code.
+Run-time checks live here too: probabilities in [0, 1], lookup keys inside their table, no value
+from a ``//`` or ``%`` by zero, results finite. Each failure is a
+:class:`~halley.errors.RunError` that names the variable and its source line, never a line of
+generated code.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TypeGuard
 
 import numpy as np
 from numpy.typing import NDArray
@@ -213,6 +214,12 @@ def _check_finite(values: NDArray[Any], start: int, variable: str, loc: str) -> 
         )
 
 
+def _check_zero(zero: Any, divisions: str, variable: str, loc: str) -> None:
+    bad = np.asarray(zero)
+    if bad.any():
+        raise LaneError(f"{variable} divides by zero in {divisions}", variable, loc, _lanes(bad))
+
+
 _HELPERS: dict[str, object] = {
     "np": np,
     "_ck": _ck,
@@ -222,6 +229,7 @@ _HELPERS: dict[str, object] = {
     "_sum_t": _sum_t,
     "_check_prob": _check_prob,
     "_check_finite": _check_finite,
+    "_check_zero": _check_zero,
 }
 
 
@@ -317,6 +325,67 @@ def negative_literal(node: ir.Node) -> bool:
     )
 
 
+def may_divide_by_zero(node: ir.Node) -> TypeGuard[ir.Binary]:
+    """Whether ``node`` is a ``//`` or ``%`` by anything but a literal other than 0."""
+    return (
+        isinstance(node, ir.Binary)
+        and node.op in ("floordiv", "mod")
+        and not (isinstance(node.b, ir.Const) and node.b.value != 0)
+    )
+
+
+def zero_division(node: ir.Node) -> ir.Node | None:
+    """A condition that holds where the value of ``node`` comes from a ``//`` or ``%`` by zero,
+    or ``None`` if it cannot. An integer has no NaN: both backends give 0 for such a division,
+    which nothing after it can tell from a right 0, so the generated code tests this condition
+    before it stores the value. A division in the branch that ``where()`` discards does not
+    count, nor one in an operand of ``&`` or ``|`` whose other operand settles the result: for a
+    ``k`` of 0, ``where(k > 0, t % k, 0)`` is 0 and ``(k > 0) & (t % k == 0)`` is false."""
+    if not any(may_divide_by_zero(n) for n in ir.walk(node)):
+        return None
+    if isinstance(node, ir.Binary) and node.op in ("and", "or"):
+        return _condition(ir.Binary(node.loc, "and", _may_be(node, True), _may_be(node, False)))
+    if isinstance(node, ir.Where):
+        parts = [zero_division(node.cond)]
+        a, b = zero_division(node.a), zero_division(node.b)
+        if a is not None or b is not None:
+            no = _condition(ir.Const(node.loc, False))
+            parts.append(_condition(ir.Where(node.loc, node.cond, a or no, b or no)))
+    else:
+        parts = [zero_division(n) for n in node.children()]
+        if may_divide_by_zero(node):
+            zero = _condition(ir.Const(node.loc, 0))
+            parts.append(_condition(ir.Binary(node.loc, "eq", node.b, zero)))
+    first, *rest = [p for p in parts if p is not None]
+    for part in rest:
+        first = _condition(ir.Binary(node.loc, "or", first, part))
+    return first
+
+
+def _may_be(node: ir.Node, value: bool) -> ir.Node:
+    """Where the condition ``node`` could be ``value`` if a division by zero in it could give any
+    number: it is settled where it could not be both."""
+    if isinstance(node, ir.Unary):
+        return _may_be(node.a, not value)
+    if isinstance(node, ir.Binary) and node.op in ("and", "or"):
+        op = node.op if value else "or" if node.op == "and" else "and"
+        return _condition(ir.Binary(node.loc, op, _may_be(node.a, value), _may_be(node.b, value)))
+    is_value = node if value else _condition(ir.Unary(node.loc, "not", node))
+    zero = zero_division(node)
+    return is_value if zero is None else _condition(ir.Binary(node.loc, "or", zero, is_value))
+
+
+def _condition(node: ir.Node) -> ir.Node:
+    """A node built here, after the checker ran, with the dimensions the checker would fill."""
+    node.dims = frozenset[str]().union(*(child.dims or () for child in node.children()))
+    return node
+
+
+def division_text(node: ir.Node) -> str:
+    """The divisions of ``node`` that :func:`zero_division` tests, for its message."""
+    return " or ".join(dict.fromkeys(ir.render(n) for n in ir.walk(node) if may_divide_by_zero(n)))
+
+
 # ---------------------------------------------------------------------------- generation
 
 
@@ -401,7 +470,8 @@ class _Generator:
             v = self.vars[node.name]
             return f"_sum_t({self.arr(node.name)}, {v.start}, H)"
         if isinstance(node, ir.MpField):
-            return self.mp(node.name, ctx)
+            field = self.mp(node.name, ctx)
+            return field if node.codes is None else f"np.array({node.codes})[{field}]"
         if isinstance(node, ir.TableLookup):
             return self.lookup(node, ctx)
         if isinstance(node, ir.ScenRead):
@@ -439,7 +509,14 @@ class _Generator:
             return f"np.logical_not({self.expr(node.a, ctx)})"
         if isinstance(node, ir.Binary):
             a = self.pow_base(node, ctx) if node.op == "pow" else self.expr(node.a, ctx)
-            return f"({a} {_BINOPS[node.op]} {self.expr(node.b, ctx)})"
+            b = self.expr(node.b, ctx)
+            if may_divide_by_zero(node):
+                step = ctx.mode == "step"
+                if value_kind(node.a, step) == value_kind(node.b, step) == SCALAR:
+                    # Python raises where NumPy gives 0; _check_zero has let through only a zero
+                    # divisor whose result is discarded
+                    b = f"({b} or 1)"
+            return f"({a} {_BINOPS[node.op]} {b})"
         if isinstance(node, ir.Where):
             return (
                 f"np.where({self.expr(node.cond, ctx)}, {self.expr(node.a, ctx)}, "
@@ -554,6 +631,17 @@ class _Generator:
     def emit(self, line: str, indent: int = 1) -> None:
         self.lines.append("    " * indent + line)
 
+    def assign(self, target: str, node: ir.Node, ctx: _Ctx, indent: int) -> None:
+        """``target = <node>``, after the check that no division by zero reaches the value."""
+        zero = zero_division(node)
+        if zero is not None:
+            self.emit(
+                f"_check_zero({self.expr(zero, ctx)}, {division_text(node)!r}, "
+                f"{self.current!r}, {_loc_str(node.loc)!r})",
+                indent,
+            )
+        self.emit(f"{target} = {self.expr(node, ctx)}", indent)
+
     def set_current(self, name: str, indent: int = 1) -> None:
         self.current = name
         self.emit(f"_cur = {name!r}", indent)
@@ -633,25 +721,25 @@ class _Generator:
         arr = self.arr(name)
         self.set_current(name, 2)
         if not v.has_time:
-            self.emit(f"{arr}[...] = {self.expr(v.expr, _Ctx('scalar'))}", 2)
+            self.assign(f"{arr}[...]", v.expr, _Ctx("scalar"), 2)
             return
         if v.init is not None:
-            self.emit(f"{arr}[0] = {self.expr(v.init, _Ctx('scalar'))}", 2)
+            self.assign(f"{arr}[0]", v.init, _Ctx("scalar"), 2)
         if v.terminal is not None:
-            self.emit(f"{arr}[H] = {self.expr(v.terminal, _Ctx('scalar'))}", 2)
+            self.assign(f"{arr}[H]", v.terminal, _Ctx("scalar"), 2)
         first, last = v.formula_range
         ctx = _Ctx("whole", first, last)
-        self.emit(f"{arr}[{first}:{_bound(last, 0)}] = {self.expr(v.expr, ctx)}", 2)
+        self.assign(f"{arr}[{first}:{_bound(last, 0)}]", v.expr, ctx, 2)
 
     def step_component(self, members: tuple[str, ...], direction: str) -> None:
         for name in members:
             v = self.vars[name]
             if v.init is not None:
                 self.set_current(name, 2)
-                self.emit(f"{self.arr(name)}[0] = {self.expr(v.init, _Ctx('scalar'))}", 2)
+                self.assign(f"{self.arr(name)}[0]", v.init, _Ctx("scalar"), 2)
             if v.terminal is not None:
                 self.set_current(name, 2)
-                self.emit(f"{self.arr(name)}[H] = {self.expr(v.terminal, _Ctx('scalar'))}", 2)
+                self.assign(f"{self.arr(name)}[H]", v.terminal, _Ctx("scalar"), 2)
         step = _Ctx("step")
         if direction == ir.FORWARD:
             for name in members:
@@ -659,11 +747,11 @@ class _Generator:
                 if v.init is None and v.start == 0:
                     self.set_current(name, 2)
                     self.emit("t = 0", 2)
-                    self.emit(f"{self.arr(name)}[0] = {self.expr(v.expr, step)}", 2)
+                    self.assign(f"{self.arr(name)}[0]", v.expr, step, 2)
             self.emit("for t in range(1, H + 1):", 2)
             for name in members:
                 self.set_current(name, 3)
-                self.emit(f"{self.arr(name)}[t] = {self.expr(self.vars[name].expr, step)}", 3)
+                self.assign(f"{self.arr(name)}[t]", self.vars[name].expr, step, 3)
         else:
             # the mirror of the forward pre-loop: a member without a terminal is defined at
             # t = H by its formula (the checker lets it read the others only within the month),
@@ -674,16 +762,16 @@ class _Generator:
                 if v.terminal is None:
                     self.set_current(name, 2)
                     self.emit("t = H", 2)
-                    self.emit(f"{self.arr(name)}[H] = {self.expr(v.expr, step)}", 2)
+                    self.assign(f"{self.arr(name)}[H]", v.expr, step, 2)
             self.emit("for t in range(H - 1, -1, -1):", 2)
             for name in members:
                 v = self.vars[name]
                 self.set_current(name, 3)
                 if v.start > 0:
                     self.emit(f"if t >= {v.start}:", 3)
-                    self.emit(f"{self.arr(name)}[t] = {self.expr(v.expr, step)}", 4)
+                    self.assign(f"{self.arr(name)}[t]", v.expr, step, 4)
                 else:
-                    self.emit(f"{self.arr(name)}[t] = {self.expr(v.expr, step)}", 3)
+                    self.assign(f"{self.arr(name)}[t]", v.expr, step, 3)
 
 
 def _dtype(v: ir.Variable) -> str:
