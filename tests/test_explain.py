@@ -34,7 +34,7 @@ from halley import (
     var,
     where,
 )
-from halley.authoring import int_field
+from halley.authoring import int_field, log, maximum, minimum
 from halley.products.term_assurance import VALUATION_DATE
 from halley.runtime import recompute, within
 from models import (
@@ -154,6 +154,59 @@ def test_recompute_raises_a_whole_number_as_the_run_does(tmp_path: Path) -> None
     )
     assert [recompute(res, pid, "x", 1) for pid in res.ids] == [0.5, 2.0]
     assert [res.lane("x", pid)[1] for pid in res.ids] == [0.5, 2.0]
+
+
+@pytest.mark.parametrize("backend", ["numpy", "numba"])
+def test_recompute_keeps_a_nan_in_minimum_and_maximum(backend: str, tmp_path: Path) -> None:
+    """A NaN as either argument is the result in the run, which the test ``x != x`` finds. The
+    interpreter took Python's ``min`` and ``max``, which give the first argument where the second
+    is a NaN."""
+    if backend == "numba":
+        pytest.importorskip("numba", reason="the Numba backend needs numba")
+
+    class Bounded(Product):
+        model_point = SIMPLE_SCHEMA
+
+        def low(self) -> Factor:
+            return log(1.0 * self.mp.k - 1.5)  # a NaN for a k of 1
+
+        def asked(self, x: Any) -> Factor:
+            return where(x != x, -1.0, x)  # type: ignore[return-value]
+
+        @var
+        def min_left(self, t: Int) -> Factor:
+            return self.asked(minimum(self.low(), 0.25))
+
+        @var
+        def min_right(self, t: Int) -> Factor:
+            return self.asked(minimum(0.25, self.low()))
+
+        @var
+        def max_left(self, t: Int) -> Factor:
+            return self.asked(maximum(self.low(), 0.25))
+
+        @var
+        def max_right(self, t: Int) -> Factor:
+            return self.asked(maximum(0.25, self.low()))
+
+    res = run(
+        build(Bounded, backend=backend),
+        model_points=k_points(1, 2, 4),
+        settings=RunSettings(valuation_date=VAL),
+        run_dir=tmp_path / "bounded",
+    )
+    least, most = [-1.0, np.log(0.5), 0.25], [-1.0, 0.25, np.log(2.5)]
+    for name, want in (
+        ("min_left", least),
+        ("min_right", least),
+        ("max_left", most),
+        ("max_right", most),
+    ):
+        lanes = [res.lane(name, pid)[1] for pid in res.ids]
+        assert lanes == pytest.approx(want, rel=1e-12), name
+        again = [recompute(res, pid, name, 1) for pid in res.ids]
+        assert again == pytest.approx(want, rel=1e-12), name
+        assert explain(res, "S00", name, 1).value == -1.0, name
 
 
 def test_explain_a_member_without_a_terminal_at_the_horizon(tmp_path: Path) -> None:

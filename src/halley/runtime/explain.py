@@ -317,10 +317,11 @@ def _call(fn: str, args: list[Any], kinds: list[str]) -> Any:
             return args[0]
         if fn in ("exp", "log", "expm1", "log1p", "sqrt"):
             return _ufunc(fn, args[0])
-        if fn == "minimum":
-            return min(args[0], args[1])
-        if fn == "maximum":
-            return max(args[0], args[1])
+        if fn in ("minimum", "maximum"):
+            a, b = args
+            if a != a or b != b:
+                return math.nan  # as np.minimum; Python's min keeps a where b is a NaN
+            return min(a, b) if fn == "minimum" else max(a, b)
         if fn == "abs":
             return abs(args[0])
     except ZeroDivisionError:

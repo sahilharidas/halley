@@ -90,7 +90,9 @@ shipped product uses one: their values, IR hashes and run ids do not move.
   not allowed". They run, as on the Numba backend.
 - `recompute` and `explain` failed with a ValueError for a variable that reads a table at a key from
   a `//` or `%` by zero in the branch that `where()` discards, and for
-  `where(self.mp.k > 1, 2, 0.5) ** -1`. They give the run's values.
+  `where(self.mp.k > 1, 2, 0.5) ** -1`. And they took the first argument of `minimum()` and
+  `maximum()` where the second is a NaN: for `y = minimum(5.0, log(self.mp.x))` and an `x` of -1,
+  the test `y != y` was true in the run and false there. They give the run's values.
 - A variable that stores the infinity or NaN of a `/` by zero, or of zero to a negative power,
   stopped the run as "x is not finite". The message now names the division:
   "x divides by zero in (mp.prem / mp.k)".
