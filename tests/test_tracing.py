@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 from typing import Any, Protocol, TypedDict, cast
 
 import numpy as np
@@ -11,6 +12,7 @@ from halley import (
     BuildError,
     Column,
     Count,
+    Factor,
     InputRule,
     Int,
     Invariant,
@@ -683,6 +685,181 @@ def test_a_parents_formula_can_be_read() -> None:
         BuildError, match=r"keep the formula of Growth in a variable of another name and read that"
     ):
         trace(Halving)
+
+
+class PlainFee(Fees):
+    """An override that leaves out ``@var``."""
+
+    def fee(self, t: Int) -> Money:
+        return self.mp.premium * self.mp.pols_if_init * 0.5
+
+
+class PlainHalf(Fees):
+    """One that reads the parent's: the decorator is what it lacks first."""
+
+    def fee(self, t: Int) -> Money:
+        return super().fee(t) * 0.5
+
+
+class BelowPlainFee(PlainFee):
+    """Has it from its parent, and another variable of its own."""
+
+    @var(init=0.0)
+    def fund(self, t: Int) -> Money:
+        return self.fund(t - 1) + self.fee(t)
+
+
+class StaticFee(Fees):
+    @staticmethod
+    def fee(t: Int) -> Any:  # type: ignore[override]
+        return 0.5
+
+
+class NoFee(Fees):
+    fee = None  # type: ignore[assignment]
+
+
+class DoubleFee(Fees):
+    @var
+    def fee(self, t: Int) -> Money:
+        return self.mp.premium * self.mp.pols_if_init * 2.0
+
+
+class FeeHelper:
+    """No relation of ``Fees``, with a method that has a variable's name."""
+
+    def fee(self, t: Int) -> Any:
+        return 0.5
+
+
+class HelperThenFees(FeeHelper, Fees):  # type: ignore[misc]
+    pass
+
+
+class PlainThenDouble(PlainFee, DoubleFee):
+    pass
+
+
+class DoubleThenPlain(DoubleFee, PlainFee):
+    """With the decorator on ``PlainFee.fee`` this would be the D9 conflict; without it the
+    override was dropped."""
+
+
+@pytest.mark.parametrize("backend", ["numpy", "numba"])
+@pytest.mark.parametrize(
+    ("model", "hides", "function"),
+    [
+        (PlainFee, "PlainFee", "PlainFee.fee"),
+        (PlainHalf, "PlainHalf", "PlainHalf.fee"),
+        (BelowPlainFee, "PlainFee", "PlainFee.fee"),
+        (StaticFee, "StaticFee", "StaticFee.fee"),
+        (NoFee, "NoFee", "NoFee"),  # no function, so the class
+        (HelperThenFees, "FeeHelper", "FeeHelper.fee"),
+        (PlainThenDouble, "PlainFee", "PlainFee.fee"),
+        (DoubleThenPlain, "PlainFee", "PlainFee.fee"),
+    ],
+)
+def test_an_override_that_is_not_a_var_is_refused(
+    model: type[Product], hides: str, function: str, backend: str
+) -> None:
+    """The output ``fee`` was the parent's while every formula that read ``fee`` had the
+    subclass's, without a word. The error is at what hides the variable."""
+    with pytest.raises(BuildError) as info:
+        build(model, backend=backend)
+    assert info.value.message == (
+        f"{hides}.fee hides the variable fee of Fees but is not a @var itself; make it a @var, "
+        "or give it another name"
+    )
+    assert info.value.loc is not None
+    assert info.value.loc.file.endswith("test_tracing.py")
+    assert info.value.loc.function == function
+
+
+def test_a_property_or_a_wrapped_function_is_refused_where_it_is_written() -> None:
+    def fee(*_: Any) -> Any:
+        return 0.5
+
+    wrapped: list[Any] = [property(fee), classmethod(fee), functools.cache(fee)]
+    for hiding in wrapped:
+        model = cast(type[Product], type("Hiding", (Fees,), {"fee": hiding}))
+        with pytest.raises(BuildError, match=r"Hiding\.fee hides the variable fee") as info:
+            trace(model)
+        assert info.value.loc is not None
+        assert info.value.loc.function.endswith("<locals>.fee")
+
+
+def test_a_method_that_hides_no_variable_is_a_helper() -> None:
+    """A plain method over a plain method, a ``@var`` over one, a ``@var`` that settles what a
+    plain override in between left open, and a helper that comes after the variable."""
+
+    class Shares(Product):
+        model_point = SIMPLE_SCHEMA
+
+        def share(self, t: Int) -> Any:
+            return 0.5
+
+        @var
+        def x(self, t: Int) -> Money:
+            return self.mp.premium * self.mp.pols_if_init * self.share(t)
+
+    class Quarter(Shares):
+        def share(self, t: Int) -> Any:
+            return 0.25
+
+    class Variable(Quarter):
+        @var
+        def share(self, t: Int) -> Factor:
+            return 1.0 / (t + 1)  # type: ignore[operator]
+
+    class Settled(DoubleFee, PlainFee):
+        @var
+        def fee(self, t: Int) -> Money:
+            return self.mp.premium * self.mp.pols_if_init * 4.0
+
+    class FeesThenHelper(DoubleFee, FeeHelper):  # type: ignore[misc]
+        pass
+
+    base = "(mp.premium * mp.pols_if_init)"
+    assert list(trace(Shares).variables) == ["x"]
+    assert render(trace(Quarter).variables["x"].expr) == f"({base} * 0.25)"
+    assert render(trace(Variable).variables["x"].expr) == f"({base} * share(t))"
+    assert render(trace(Settled).variables["fee"].expr) == f"({base} * 4.0)"
+    assert render(trace(FeesThenHelper).variables["fee"].expr) == f"({base} * 2.0)"
+
+
+def test_a_build_time_parameter_may_not_have_a_variables_name() -> None:
+    """The parameter hides the variable from every formula, as a plain attribute does: with a
+    value given to ``build()`` the output was still the parent's variable."""
+
+    class Given(Fees):
+        fee: Static[float]  # type: ignore[assignment]
+
+    class Default(Fees):
+        fee: Static[float] = 0.5  # type: ignore[assignment]
+
+    class Later(Product):
+        model_point = SIMPLE_SCHEMA
+        load: Static[float] = 0.5
+
+    class Below(Later):
+        @var
+        def load(self, t: Int) -> Factor:  # type: ignore[override]
+            return self.mp.k * 0.25
+
+    for model, statics, parameter, variable in (
+        (Given, {"fee": 0.5}, "Given.fee", "Fees"),
+        (Given, {}, "Given.fee", "Fees"),
+        (Default, {}, "Default.fee", "Fees"),
+        (Below, {}, "Later.load", "Below"),
+    ):
+        with pytest.raises(BuildError) as info:
+            trace(model, cast(dict[str, object], statics))
+        at, _, name = info.value.message.partition(" is a build-time parameter, but ")
+        assert at.endswith(parameter)
+        assert name.startswith(f"{parameter.split('.')[1]} is a @var of ")
+        assert name.endswith(f"{variable}; rename the parameter")
+        assert info.value.loc is not None
+        assert info.value.loc.function.endswith(parameter.split(".")[0])
 
 
 def test_two_tables_or_scenario_inputs_of_one_name_are_refused() -> None:

@@ -161,10 +161,14 @@ def _resolve_statics(model: type[Product], overrides: dict[str, object]) -> dict
             ) from exc
         for name, hint in hints.items():
             if getattr(hint, "__origin__", None) is Static:
-                if name in _RESERVED_STATICS:
+                taken = _RESERVED_STATICS.get(name)
+                for k in model.__mro__:  # formulas would read the parameter, not the variable
+                    if taken is None and isinstance(vars(k).get(name), VarDef):
+                        taken = f"a @var of {k.__qualname__}"
+                if taken is not None:
                     raise BuildError(
                         f"{klass.__qualname__}.{name} is a build-time parameter, but {name} is "
-                        f"{_RESERVED_STATICS[name]}; rename the parameter",
+                        f"{taken}; rename the parameter",
                         _class_loc(klass),
                     )
                 declared[name] = getattr(model, name, _MISSING)
@@ -306,7 +310,8 @@ def _check_column_names(model: type[Product], tables: dict[str, ir.TableDecl]) -
 
 
 def _collect_vars(model: type[Product]) -> dict[str, VarDef]:
-    """Every ``@var`` visible on the class, with the D9 conflict rule."""
+    """Every ``@var`` of the class and its parents, with the D9 conflict rule. An attribute that
+    hides one without being one is refused (:func:`_check_hidden`)."""
     names: list[str] = []
     for klass in reversed(model.__mro__):
         for name, value in vars(klass).items():
@@ -314,7 +319,8 @@ def _collect_vars(model: type[Product]) -> dict[str, VarDef]:
                 names.append(name)
     out: dict[str, VarDef] = {}
     for name in names:
-        definers = [k for k in model.__mro__ if isinstance(vars(k).get(name), VarDef)]
+        holders = [k for k in model.__mro__ if name in vars(k)]
+        definers = [k for k in holders if isinstance(vars(k)[name], VarDef)]
         effective = definers[0]
         reserved = _RESERVED_NAMES.get(name)
         if reserved is not None:
@@ -322,6 +328,7 @@ def _collect_vars(model: type[Product]) -> dict[str, VarDef]:
                 f"{name} is {reserved} (self.{name}); rename the variable",
                 vars(effective)[name].loc,
             )
+        _check_hidden(name, holders, definers)
         if effective is not model:
             for i, d1 in enumerate(definers):
                 for d2 in definers[i + 1 :]:
@@ -334,6 +341,36 @@ def _collect_vars(model: type[Product]) -> dict[str, VarDef]:
                         )
         out[name] = vars(effective)[name]
     return out
+
+
+def _check_hidden(name: str, holders: list[type], definers: list[type]) -> None:
+    """Of the classes that have the attribute ``name`` (``holders``, in the model's order), those
+    in ``definers`` make it a ``@var``. One that makes it anything else over a parent's ``@var``
+    is a slip, most often an override without the decorator: formulas read what the class holds,
+    and the output would still be the parent's. A subclass of it that declares the variable
+    settles what is meant."""
+    for klass in holders:
+        if any(issubclass(d, klass) for d in definers):
+            continue
+        hidden = [d for d in definers if issubclass(klass, d)]
+        if not hidden and klass is holders[0]:  # a parent beside theirs, listed before it
+            hidden = definers
+        if hidden:
+            raise BuildError(
+                f"{klass.__qualname__}.{name} hides the variable {name} of "
+                f"{hidden[0].__qualname__} but is not a @var itself; make it a @var, or give it "
+                "another name",
+                _attribute_loc(klass, vars(klass)[name]),
+            )
+
+
+def _attribute_loc(klass: type, value: Any) -> Loc | None:
+    """Where an attribute is written: its function, also under a ``staticmethod``, a property or
+    another wrapper, and the class for anything else."""
+    fn = inspect.unwrap(getattr(value, "fget", value))
+    if not inspect.isfunction(fn):
+        return _class_loc(klass)
+    return Loc(fn.__code__.co_filename, fn.__code__.co_firstlineno, fn.__qualname__)
 
 
 def _trace_var(vd: VarDef, inst: Product, scope: BoundaryScope) -> ir.Variable:

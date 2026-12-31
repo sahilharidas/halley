@@ -6,10 +6,10 @@ when.
 
 ## 0.2.2 (unreleased)
 
-Halley 0.2.1 still ran three kinds of model without an error or a warning and gave a wrong
-number, or skipped a check, on both backends (its known limitations, below). So did 0.2.0, and
-0.1.0, which has the NumPy backend only. Each is now an error that points at the model's source.
-No shipped product uses one: their values, IR hashes and run ids do not move.
+Halley 0.2.1 still ran four kinds of model without an error or a warning and gave a wrong
+number, or skipped a check, on both backends (its known limitations, below, list three of them).
+So did 0.2.0, and 0.1.0, which has the NumPy backend only. Each is now an error that points at the
+model's source. No shipped product uses one: their values, IR hashes and run ids do not move.
 
 ### Models 0.2.1 computed wrongly, now errors
 
@@ -19,6 +19,12 @@ No shipped product uses one: their values, IR hashes and run ids do not move.
   `fund`. This is a BuildError at the read. Keep the parent's formula in a variable of another
   name, with `cf_base = Base.cf` in the class body, and read `self.cf_base(t)`. In a class that
   does not override `cf`, `super().cf(t)` still reads the one `cf` there is.
+- A subclass that wrote its own `cf` and left out the `@var` was run with both formulas. Over a
+  parent's `cf` of 10 a month, with a plain `def cf(self, t)` that returns 9 and a `twice` that
+  returns `self.cf(t) * 2.0`, the output `cf` was still 10, while `twice` was 18. This is a
+  BuildError at the method, or at the class for an attribute that is no function, such as
+  `cf = 9.0` or a build-time parameter named after a variable. Make it a `@var`, or give it another
+  name. A plain method that hides no variable is still a helper.
 - A `/` by zero gave an infinity, which a comparison, `minimum()`, `maximum()`, `exp()` or another
   division turned into an ordinary number. For a policy whose `prem` is 200 and whose `k` is 0,
   `minimum(self.mp.prem / self.mp.k, self.mp.prem)` was 200,
@@ -80,9 +86,6 @@ Python arithmetic, of which the first item here is what remains.
 - An infinity or a NaN that comes from anything but a division still stops the run only where a
   variable stores it. `minimum((1.0 * self.mp.k) ** -1, 1.0)` is 1 for a policy whose `k` is 0, and
   `log(0.0)` is below every number, without a word. Guard such a formula with a `where()`.
-- A method that hides a parent's `@var` and is not a `@var` itself is not refused. In a subclass
-  that defines `cf` without the decorator, the output `cf` is still the parent's, while the
-  formulas that read `self.cf(t)` use the subclass's, without a word.
 - `recompute` and `explain` of a variable that reads a table at a key from a `//` or `%` by zero,
   in the branch that `where()` discards, fail with a ValueError. The run itself is right.
 
